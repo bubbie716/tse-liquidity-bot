@@ -131,6 +131,39 @@ class LockTests(unittest.IsolatedAsyncioTestCase):
         await self.e._snapshot()
         self.assertTrue(await self.e._advance_lock(I))
         self.assertIsNone(self.db.lock_ioc(I.symbol))
+    async def test_lock_fill_position_visible_before_order_terminal(self):
+        # The IOC has filled, but the active-order feed still lists its
+        # pre-fill state. The next snapshot must not count the fill twice.
+        self.assertTrue(await self.e._prepare_lock(I,self.old))
+        await self.e._snapshot()
+        self.assertTrue(await self.e._advance_lock(I))
+        oid,baseline,_=self.db.lock_ioc(I.symbol)
+        terminal=self.api.closed[oid]
+        self.api.raw[oid]={**terminal,"status":"open","filled_qty":0}
+        await self.e._snapshot()
+        self.assertEqual(self.e.positions[I.symbol],baseline-1)
+        self.assertTrue(await self.e._advance_lock(I))
+        self.api.raw.pop(oid)
+        await self.e._snapshot()
+        self.assertTrue(await self.e._advance_lock(I))
+        self.assertIsNone(self.db.lock_ioc(I.symbol))
+        self.assertIsNone(self.e._futures_expected)
+        self.assertFalse(self.e._futures_fill_wait)
+        self.assertFalse(self.e._futures_unconfirmed)
+
+    async def test_lock_shift_preserves_one_contract_of_headroom(self):
+        self.assertFalse(self.e._lock_params_ok(I,"buy",D("100"),4))
+        self.assertFalse(self.e._lock_params_ok(I,"sell",D("100"),-4))
+        self.assertTrue(self.e._lock_params_ok(I,"buy",D("100"),3))
+        self.assertTrue(self.e._lock_params_ok(I,"sell",D("100"),4))
+        self.assertTrue(self.e._lock_params_ok(I,"buy",D("100"),-4))
+
+    async def test_lock_shift_blocked_when_previous_fill_unreconciled(self):
+        self.e._futures_expected=1
+        self.e._futures_fill_wait[KEY]=1
+        self.assertFalse(await self.e._prepare_lock(I,self.old))
+        self.assertEqual(len(self.api.raw),2)
+
     async def test_repost_cancel_and_create_new_at_same_price(self):
         self.e.cfg["lock_shift_enabled"]=False
         self.e.tenure.failed.pop(KEY,None)
