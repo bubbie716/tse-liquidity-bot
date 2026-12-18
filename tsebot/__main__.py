@@ -12,7 +12,7 @@ from .api import TSE
 from .store import Store
 from .engine import Engine
 from .model import dec
-from .guards import ADAPTIVE_DEFAULTS
+from .guards import ADAPTIVE_DEFAULTS, RECOVERY_DEFAULTS
 from .terminal_mirror import TerminalMirror
 
 LOG=logging.getLogger("tsebot")
@@ -64,14 +64,15 @@ def load_config(path):
               "daily_price_collar":cfg["price_collar"],"daily_price_collars":{},
               "bond_seed_collars":{},"daily_reference_overrides":{},
               "chase_move_limit":4,"chase_window_seconds":20,"chase_cooldown_seconds":60}
-    for k,v in {**defaults,**ADAPTIVE_DEFAULTS}.items(): cfg.setdefault(k,v)
-    for k in ("tenure_repost_enabled","lock_shift_enabled","adaptive_price_enabled"):
+    for k,v in {**defaults,**ADAPTIVE_DEFAULTS,**RECOVERY_DEFAULTS}.items(): cfg.setdefault(k,v)
+    for k in ("tenure_repost_enabled","lock_shift_enabled","adaptive_price_enabled","inventory_recovery_enabled","adaptive_release_legacy_tsegs_anchor"):
         if not isinstance(cfg[k],bool): raise ValueError(f"{k} must be boolean")
     for key,lo,hi in (("tenure_poll_seconds",2,30),("tenure_stall_seconds",10,300),
                       ("tenure_max_age_seconds",5,120),("repost_cooldown_seconds",10,3600),
                       ("repost_daily_limit",0,1000),("lock_shift_daily_limit",0,100),
                       ("lock_shift_cooldown_seconds",20,3600),("lock_shift_max_position",1,35),
                       ("futures_position_limit",1,100),("adaptive_confirm_seconds",60,1800),
+                      ("inventory_recovery_cooldown_seconds",15,600),
                       ("chase_move_limit",2,20),("chase_window_seconds",5,120),
                       ("chase_cooldown_seconds",10,600)):
         if type(cfg[key]) is not int or not lo<=cfg[key]<=hi:
@@ -89,7 +90,8 @@ def load_config(path):
         mapping=cfg[key]
         if not isinstance(mapping,dict) or any(k not in allowed or not 0<dec(v)<=dec("0.1") for k,v in mapping.items()):
             raise ValueError(f"Invalid {key}: use selected symbols and collars >0 and <=0.1")
-    for key,max_value in (("adaptive_step_limit","0.10"),("adaptive_futures_max_drift","0.50"),
+    for key,max_value in (("inventory_recovery_adverse_collar","0.025"),("inventory_recovery_favorable_collar","0.10"),
+                          ("adaptive_step_limit","0.10"),("adaptive_futures_max_drift","0.50"),
                           ("adaptive_bond_max_drift","0.25"),("adaptive_stability","0.025"),
                           ("adaptive_max_spread","0.05"),("adaptive_reference_agreement","0.05")):
         if not 0<dec(cfg[key])<=dec(max_value):
@@ -102,6 +104,13 @@ def load_config(path):
             raise ValueError("Invalid daily_reference_overrides entry")
         if date.fromisoformat(entry["et_date"]).isoformat()!=entry["et_date"] or not dec(entry["reference"]).is_finite() or dec(entry["reference"])<=0:
             raise ValueError("Invalid daily reference date or price")
+    # Release only the exact old pin requested by the owner. Preserve the
+    # SQLite daily baseline and any other explicit, including future, overrides.
+    legacy=overrides.get("TSEGS_S1")
+    cfg["legacy_tsegs_anchor_released"]=bool(cfg["adaptive_release_legacy_tsegs_anchor"] and
+        legacy and legacy["et_date"]=="2026-12-18" and dec(legacy["reference"])==dec("116.11"))
+    if cfg["legacy_tsegs_anchor_released"]:
+        cfg["daily_reference_overrides"]={k:v for k,v in overrides.items() if k!="TSEGS_S1"}
     return cfg
 
 async def main(args, cfg, db):

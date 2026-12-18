@@ -47,6 +47,9 @@ class Engine:
         self.paused_symbols=set(self.store.get("paused_symbols",[]))
         self._lock_notices={}
         self._inventory_notices={}
+        self._recovery_notices={}
+        self._credit_public={}
+        self._credit_public_at=-1e9
         self._futures_fill_wait={}
         self._futures_expected=None
         self._futures_unconfirmed={}
@@ -179,6 +182,52 @@ class Engine:
             except Exception as e:
                 LOG.warning("Daily standings unavailable: %s",str(e))
             self.standings_at=now
+
+    async def refresh_missing_credit(self):
+        """Read-only public cross-check of missing personal rows, never trading evidence."""
+        if not self.live or self.maintenance_stage() or self.maintenance_active:
+            return
+        now=time.monotonic()
+        if now-self._credit_public_at<self.cfg["standings_seconds"]:
+            return
+        data=self.projections
+        et_day=day()
+        if (not 0<=now-self.credit_sample_at<=self.cfg.get("tenure_max_age_seconds",15)
+                or not isinstance(data,dict) or data.get("et_date")!=et_day
+                or data.get("program_enabled") is False or data.get("payouts_enabled") is False
+                or not isinstance(data.get("items"),list)):
+            return
+        missing={s for s in self.instruments if any(self._credit_issue(s,side)=="no exchange credit row"
+                                                     for side in ("buy","sell"))}
+        self._credit_public_at=now
+        if not missing:
+            self._credit_public={}
+            return
+        async def check(symbol):
+            try:
+                raw=await self.log_api.leaderboard(symbol,et_day)
+                if isinstance(raw,dict) and raw.get("et_date",et_day)!=et_day:
+                    raise ValueError("date mismatch")
+                counts={"buy":0,"sell":0}
+                for row in rows(raw,"items"):
+                    if row.get("symbol",symbol)!=symbol: raise ValueError("symbol mismatch")
+                    side={"bid":"buy","ask":"sell"}[row["side"]]
+                    if dec(row["tenure_seconds"])<0: raise ValueError("negative credit")
+                    counts[side]+=1
+                return symbol,(et_day,now,counts)
+            except Exception:
+                return symbol,(et_day,now,None)
+        self._credit_public=dict(await asyncio.gather(*(check(s) for s in sorted(missing))))
+
+    def _public_credit_report(self,symbol,side):
+        result=self._credit_public.get(symbol)
+        if not result or result[0]!=day() or not 0<=time.monotonic()-result[1]<=max(90,self.cfg["standings_seconds"]*3):
+            return "public check pending/stale"
+        counts=result[2]
+        if counts is None: return "public leaderboard unavailable/invalid"
+        n=counts[side]
+        if n: return f"public leaderboard: {n} credited row(s); personal row absent"
+        return "public leaderboard: no side rows; exchange eligibility unconfirmed"
 
     async def refresh_tenure(self):
         """Separate reporting connection. Failure disables aggressive recovery, not quoting."""
@@ -465,19 +514,129 @@ class Engine:
             return False
         return True
 
-    async def _submit(self,ins,side,price,qty,old=None,seed=False,lock_baseline=None):
+    def _recovery_required(self,ins):
+        if (not self.cfg.get("inventory_recovery_enabled",True) or ins.kind!="futures"
+                or ins.symbol!=self.cfg["futures_symbol"] or self.mode!="quoting"):
+            return False
+        cap=self.cfg.get("futures_position_limit",5)
+        p=self.positions.get(ins.symbol,0)
+        return abs(p)>cap or (self._futures_expected is not None and abs(self._futures_expected)>cap)
+
+    def _recovery_side(self,ins):
+        if not self._recovery_required(ins) or ins.symbol not in self.positions:
+            return None
+        if self._futures_unconfirmed or self._futures_fill_wait or self._futures_expected is not None:
+            return None # require exact position/terminal reconciliation on BOTH sides
+        p=self.positions[ins.symbol]
+        if abs(p)<=self.cfg.get("futures_position_limit",5):
+            return None
+        return "sell" if p>0 else "buy"
+
+    def _recovery_price_ok(self,ins,side,price):
+        now=time.monotonic()
+        if (self._recovery_side(ins)!=side or self._metadata_day!=day()
+                or not 0<=now-self.metadata_at<=self.cfg["metadata_seconds"]+max(2,self.cfg["poll_seconds"]*2)
+                or not self.snapshot_at or not 0<=now-self.snapshot_at<=max(2,self.cfg["poll_seconds"]*3+2)):
+            return False
+        b=self.books.get(ins.symbol)
+        if b is None or (b.bid is not None and b.ask is not None and b.bid>=b.ask):
+            return False
+        lo,hi=self.guard.recovery_bounds(ins,side)
+        if not lo<=price<=hi or price<=ZERO or floor_tick(price,ins.tick)!=price:
+            return False
+        # Always require displayed opposing liquidity. GTC limits are
+        # nonmarketable on this snapshot; the book can race before arrival.
+        if side=="sell": return b.bid is not None and price>b.bid
+        return b.ask is not None and price<b.ask
+
+    def _recovery_notice(self,ins,reason):
+        if self._recovery_notices.get(ins.symbol)!=reason:
+            self._recovery_notices[ins.symbol]=reason
+            LOG.info("Inventory recovery %s: %s",ins.symbol,reason)
+
+    async def _recover_inventory(self,ins):
+        s=ins.symbol
+        side=self._recovery_side(ins)
+        existing=[o for o in self.orders if o.symbol==s]
+        # Do not submit while another order can fill, even on the reducing
+        # side. In particular never hedge away an unconfirmed order.
+        if side is None or len(existing)>1 or any(o.side!=side or o.qty!=1 for o in existing):
+            self._recovery_notice(ins,"waiting for position/order reconciliation")
+            for o in existing:
+                if o.status in ("open","partial"): await self._cancel(o)
+            return
+        old=existing[0] if existing else None
+        if old and old.id in self._cancel_pending:
+            self._recovery_notice(ins,"waiting for cancellation")
+            await self._cancel(old)
+            return
+        if old and old.status not in ("open","partial"):
+            self._recovery_notice(ins,"waiting for order acceptance")
+            return
+        b=self.books[s]
+        lo,hi=self.guard.recovery_bounds(ins,side)
+        price=(max(lo,floor_tick(b.bid,ins.tick)+ins.tick) if b.bid is not None else None) if side=="sell" else (
+                min(hi,ceil_tick(b.ask,ins.tick)-ins.tick) if b.ask is not None else None)
+        valid_old=bool(old and self._recovery_price_ok(ins,side,old.price))
+        if old and valid_old and (old.price==(b.ask if side=="sell" else b.bid) or self.guard.active(s)):
+            self._recovery_notice(ins,f"working reducing {'ASK' if side=='sell' else 'BID'}")
+            return # no queue-priority repost or lock shift during recovery
+        if price is None or not self._recovery_price_ok(ins,side,price):
+            self._recovery_notice(ins,"waiting for eligible opposing liquidity/reference")
+            if old and not valid_old: await self._cancel(old)
+            return
+        if old and not valid_old:
+            await self._cancel(old)
+            return
+        if self.guard.active(s):
+            self._recovery_notice(ins,"bidding-war cooldown")
+            return
+        if old and old.price==price:
+            self._recovery_notice(ins,f"working reducing {'ASK' if side=='sell' else 'BID'}")
+            return
+        last=self.store.get(f"inventory_recovery_last:{s}",0)
+        if time.time()-last<self.cfg.get("inventory_recovery_cooldown_seconds",30):
+            self._recovery_notice(ins,"mutation cooldown")
+            return
+        if not self._affordable(ins,side,price,1,old):
+            self._recovery_notice(ins,"cash or exposure guard")
+            return
+        if self.guard.assess(s,side,price,old.price if old else None):
+            self._recovery_notice(ins,"bidding-war cooldown")
+            return
+        if await self._submit(ins,side,price,1,old,recovery=True):
+            self.guard.record(s,side,price,old.price if old else None)
+            self._recovery_notice(ins,f"working reducing {'ASK' if side=='sell' else 'BID'}")
+
+    async def _submit(self,ins,side,price,qty,old=None,seed=False,lock_baseline=None,recovery=False):
         # Final independent price and operator guard before any order mutation.
         if ins.symbol in self.paused_symbols or self.mode not in ("quoting","liquidating") or self.maintenance_stage():
             return False
         if not self._inventory_ok(ins,side,qty,old):
             self._inventory_notice(ins,side,self._inventory_capacity(ins,side,old))
             return False
-        lo,hi=self.guard.bounds(ins,seed=seed)
-        if not lo<=price<=hi or self.guard.active(ins.symbol) and (seed or lock_baseline is not None):
-            LOG.warning("Price protection blocked submission %s %s @ %s",ins.symbol,side,price)
-            return False
+        if recovery:
+            # Independent exception gate: only one passive reducing contract,
+            # with a synchronized excess position and no other active orders.
+            if (seed or lock_baseline is not None or qty!=1 or self.guard.active(ins.symbol) or
+                    self.store.lock_ioc(ins.symbol) or self.store.uncertain() or
+                    any(o.symbol==ins.symbol and (old is None or o.id!=old.id) for o in self.orders) or
+                    (old is not None and (old.qty!=1 or old.side!=side or old.status not in ("open","partial") or
+                                         old.id in self._cancel_pending or old not in self.orders)) or
+                    not self._recovery_price_ok(ins,side,price) or not self._affordable(ins,side,price,qty,old)):
+                return False
+            key=f"inventory_recovery_last:{ins.symbol}"
+            now=time.time()
+            if now-self.store.get(key,0)<self.cfg.get("inventory_recovery_cooldown_seconds",30):
+                return False
+            self.store.set(key,now) # persist before sending: unsuccessful attempts also count
+        else:
+            lo,hi=self.guard.bounds(ins,seed=seed)
+            if not lo<=price<=hi or self.guard.active(ins.symbol) and (seed or lock_baseline is not None):
+                LOG.warning("Price protection blocked submission %s %s @ %s",ins.symbol,side,price)
+                return False
         if self.live:
-            action="lock_shift" if lock_baseline is not None else ("seed" if seed else ("replace" if old else "create"))
+            action="inventory_recovery" if recovery else ("lock_shift" if lock_baseline is not None else ("seed" if seed else ("replace" if old else "create")))
             token=self.store.begin(action,ins.symbol,{"old_id":old.id if old else None,"side":side,"price":str(price),"qty":qty})
             # Persist the idempotency token before sending. Unknown outcomes halt instead of replaying.
             try:
@@ -831,6 +990,20 @@ class Engine:
                 for o in [o for o in self.orders if o.symbol==ins.symbol]:
                     if o.status in ("open","partial"): await self._cancel(o)
                 continue
+            if self._recovery_required(ins):
+                blocked.add(ins.symbol)
+                self._lock_intent.pop(ins.symbol,None)
+                if ins.symbol not in self._recovery_notices:
+                    self.tenure.reset_symbol(ins.symbol)
+                if self.store.lock_ioc(ins.symbol):
+                    await self._advance_lock(ins)
+                else:
+                    await self._recover_inventory(ins)
+                continue
+            if ins.symbol in self._recovery_notices:
+                self._recovery_notices.pop(ins.symbol,None)
+                self.tenure.reset_symbol(ins.symbol)
+                LOG.info("Inventory recovery %s: excess cleared; ordinary price guards restored",ins.symbol)
             if await self._advance_lock(ins) or await self._seed_bond(ins):
                 blocked.add(ins.symbol)
         pairs=[(s,side) for s in self.instruments for side in ("buy","sell") if s not in blocked]
@@ -1060,6 +1233,7 @@ class Engine:
         async def reporting():
             while not self.shutdown:
                 await self.refresh_bounties()
+                await self.refresh_missing_credit()
                 await asyncio.sleep(15)
         async def tenure_reporting():
             while not self.shutdown:
@@ -1115,6 +1289,7 @@ class Engine:
                 f"Trading API median / p95: {self._api_latency_summary()}\n"
                 f"Lock shifts: {self.store.action_count('lock_shift',self.cfg['futures_symbol'],'both')[0]}/{self.cfg.get('lock_shift_daily_limit',21)} today ET ({'enabled' if self.cfg.get('lock_shift_enabled',False) else 'disabled'})\n"
                 f"Futures inventory: {self._inventory_report()}\n"
+                f"Inventory recovery: {self._recovery_notices.get(self.cfg['futures_symbol'],'inactive')}\n"
                 f"Paused markets: {', '.join(sorted(self.paused_symbols)) or 'none'}\n"
                 f"Chase cooldowns: {self._cooldown_report()}\n"
                 f"Maintenance: {('paused; resume '+self.resume_mode+'; '+self.maintenance_notice) if self.maintenance_active else 'inactive'}\n"
@@ -1153,6 +1328,8 @@ class Engine:
                f"Budget {cash('budget')} · per market {cash('per_symbol_cap')} · reserve {cash('cash_reserve')}",
                f"Quote ×{c['quote_quantity']} · futures shorts {flag('allow_futures_short')}",
                f"Futures inventory limit: ±{c.get('futures_position_limit',5)} contracts (including same-side working and pending orders)",
+               f"Inventory recovery {flag('inventory_recovery_enabled',True)} · 1 passive reducing contract · {c.get('inventory_recovery_cooldown_seconds',30)}s mutation cooldown",
+               f"Recovery reference collar: adverse ≤{pct(min(dec(c['price_collar']),dec(c.get('inventory_recovery_adverse_collar','0.025'))))} · favorable ≤{pct(c.get('inventory_recovery_favorable_collar','0.05'))}",
                f"Markets: {c['futures_symbol']}, {', '.join(c['bond_symbols'])} · bond tick {c['bond_tick']}",
                "**Timing**",
                f"Book {c['poll_seconds']}s · credit {c.get('tenure_poll_seconds',3)}s · stall {c.get('tenure_stall_seconds',12)}s · max credit age {c.get('tenure_max_age_seconds',15)}s",
@@ -1172,6 +1349,8 @@ class Engine:
             if overrides: lines.append(label+": "+", ".join(f"{k} ±{pct(v)}" for k,v in overrides.items()))
         for sym,v in c.get("daily_reference_overrides",{}).items():
             lines.append(f"Anchor override: {sym} R${dec(v['reference']):.2f} ({v['et_date']} ET)")
+        if c.get("legacy_tsegs_anchor_released"):
+            lines.append("TSEGS legacy pin released; daily opening baseline retained.")
         lines.extend(["**Operations**",
                       f"Maintenance {c['maintenance_start']}–{c['maintenance_end']} ({c['maintenance_timezone']}) · cancel lead {c['maintenance_cancel_lead_seconds']}s",
                       f"Failure limit {c['max_failures']} · paper autostart {flag('auto_start_paper')}",
@@ -1203,10 +1382,17 @@ class Engine:
             lines.append(f"Reference {ins.ref:.2f} · {self.guard.adaptation_status(ins)}")
             effective_lo,effective_hi=self.guard.bounds(ins)
             if effective_lo>effective_hi:
-                lines.append("🛡️ Anchor and rolling bands do not overlap; no eligible quote")
+                lines.append("🛡️ Anchor and rolling bands do not overlap; no ordinary quote")
             else:
                 lines.append(f"Eligible band R${effective_lo:.2f}–{effective_hi:.2f}")
-            if ins.kind=="futures": lines.append("Inventory "+self._inventory_report())
+            if ins.kind=="futures":
+                lines.append("Inventory "+self._inventory_report())
+                if self._recovery_required(ins):
+                    side=self._recovery_side(ins)
+                    band=self.guard.recovery_bounds(ins,side) if side else None
+                    lines.append("Recovery "+(f"{'ASK' if side=='sell' else 'BID'} only · R${band[0]:.2f}–{band[1]:.2f}" if band else "waiting for synchronized position")
+                                 +" · "+self._recovery_notices.get(sym,"waiting"))
+
             for side,label in (("buy","BID"),("sell","ASK")):
                 best,total=top_depth(book,side)
                 own=[o for o in self.orders if o.symbol==sym and o.side==side and o.status in ("open","partial")]
@@ -1221,7 +1407,9 @@ class Engine:
                 remain=self.guard.remaining(sym,side)
                 if remain>0: credit=f"🛡️ cooldown {int(remain)+1}s"
                 elif not own and sym not in self.paused_symbols:
-                    if ins.kind=="futures" and self._inventory_capacity(ins,side)==0:
+                    if self._recovery_required(ins) and side==self._recovery_side(ins):
+                        credit="🛡️ recovery · "+self._recovery_notices.get(sym,"waiting")
+                    elif ins.kind=="futures" and self._inventory_capacity(ins,side)==0:
                         credit="🛡️ inventory capped / pending reconciliation"
                     elif effective_lo>effective_hi or target(ins,book,side,None,dec(self.cfg["price_collar"]),(effective_lo,effective_hi)) is None:
                         credit="🛡️ no eligible in-band quote"
@@ -1254,7 +1442,10 @@ class Engine:
         for symbol in self.instruments:
             lines.append(f"**{symbol}**")
             for side,label in (("buy","BID"),("sell","ASK")):
-                lines.append(f"{label}: {self._credit_issue(symbol,side)}")
+                issue=self._credit_issue(symbol,side)
+                if issue=="no exchange credit row":
+                    issue+=" · "+self._public_credit_report(symbol,side)
+                lines.append(f"{label}: {issue}")
         return "\n".join(lines)
 
     def payout_report(self):

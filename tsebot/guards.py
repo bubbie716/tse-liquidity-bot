@@ -4,6 +4,14 @@ import time
 from .model import D, dec, ceil_tick, floor_tick
 from .store import day
 
+RECOVERY_DEFAULTS={
+    "inventory_recovery_enabled": True,
+    "inventory_recovery_cooldown_seconds": 30,
+    "inventory_recovery_adverse_collar": "0.025",
+    "inventory_recovery_favorable_collar": "0.05",
+    "adaptive_release_legacy_tsegs_anchor": True,
+}
+
 ADAPTIVE_DEFAULTS={
     "adaptive_price_enabled": True,
     "adaptive_confirm_seconds": 120,
@@ -118,7 +126,15 @@ class PriceGuard:
         base=self.anchor(ins,et_day)
         anchor=self.adaptive_anchor(ins,et_day)
         c=self.daily_collar(ins)
-        if anchor*(1-c)<=ins.ref<=anchor*(1+c):
+        drift=dec(self.option("adaptive_stability"))
+        lower,upper=anchor*(1-c),anchor*(1+c)
+        ref_outside=not lower<=ins.ref<=upper
+        # Usually the reference must leave the active band. An edge case after
+        # a partial step: the reference may be just inside but a corroborating
+        # external midpoint still outside. Recenter toward the reference, never
+        # toward the book alone, so a partially shifted anchor need not strand
+        # a legitimate market at the boundary.
+        if not ref_outside and abs(ins.ref/anchor-1)<=drift:
             return block("reference within band")
         if abs(ins.ref/base-1)>self.max_drift(ins):
             return block("reference exceeds daily adaptive drift cap")
@@ -126,11 +142,12 @@ class PriceGuard:
         if ext is None:
             return block("waiting for two-sided external book")
         mid,spread=ext
+        if not ref_outside and not ((mid>upper and ins.ref>anchor) or (mid<lower and ins.ref<anchor)):
+            return block("reference within band")
         if spread>dec(self.option("adaptive_max_spread")):
             return block("external spread too wide")
         if abs(mid/ins.ref-1)>dec(self.option("adaptive_reference_agreement")):
             return block("reference and external book disagree")
-        drift=dec(self.option("adaptive_stability"))
         gap=max(5,self.cfg["poll_seconds"]*3+2)
         candidate=self._candidates.get(key)
         if (candidate is None or not 0<=now-candidate.last<=gap or metadata_at<candidate.metadata_at
@@ -183,6 +200,14 @@ class PriceGuard:
         lo,hi=self.daily_bounds(ins,et_day)
         collar=dec(self.cfg.get("bond_seed_collars",{}).get(ins.symbol,self.cfg["price_collar"]) if seed else self.cfg["price_collar"])
         return max(lo,ceil_tick(ins.ref*(1-collar),ins.tick)),min(hi,floor_tick(ins.ref*(1+collar),ins.tick))
+
+    def recovery_bounds(self,ins,side):
+        # No opening-anchor exception for ordinary quotes. Only the separately
+        # verified inventory-reducing path may use these directional limits.
+        adverse=min(dec(self.cfg["price_collar"]),dec(self.cfg.get("inventory_recovery_adverse_collar","0.025")))
+        favorable=dec(self.cfg.get("inventory_recovery_favorable_collar","0.05"))
+        down,up=(adverse,favorable) if side=="sell" else (favorable,adverse)
+        return ceil_tick(ins.ref*(1-down),ins.tick),floor_tick(ins.ref*(1+up),ins.tick)
 
     def _state(self,symbol,side):
         key=(symbol,side)

@@ -49,5 +49,10 @@
   "adaptive_bond_max_drift": "0.10",
   "adaptive_stability": "0.005",
   "adaptive_max_spread": "0.02",
-  "adaptive_reference_agreement": "0.01"
+  "adaptive_reference_agreement": "0.01",
+  "inventory_recovery_enabled": true,
+  "inventory_recovery_cooldown_seconds": 30,
+  "inventory_recovery_adverse_collar": "0.025",
+  "inventory_recovery_favorable_collar": "0.05",
+  "adaptive_release_legacy_tsegs_anchor": true
 }

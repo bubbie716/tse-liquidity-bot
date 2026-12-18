@@ -157,3 +157,7 @@ See [GUARD-UPGRADE.md](GUARD-UPGRADE.md) for the original price protection and b
 ## Futures inventory update
 
 See [INVENTORY-UPGRADE.md](INVENTORY-UPGRADE.md) for the default five-contract projected futures position limit, credit diagnostics and reconciliation behavior.
+
+## Inventory recovery and missing-credit cross-check
+
+See [INVENTORY-RECOVERY.md](INVENTORY-RECOVERY.md) for the automatic one-contract passive recovery path for excess TXX inventory, the legacy TSEGS pin release, and the read-only public leaderboard diagnostics.

@@ -50,6 +50,9 @@ def pretty_terminal(record, text):
     if text.startswith("Adaptive price "):
         symbol,detail=text.removeprefix("Adaptive price ").split(": ",1)
         return f"🛡️ **{symbol}** · adaptive price · {detail}"
+    if text.startswith("Inventory recovery "):
+        symbol,detail=text.removeprefix("Inventory recovery ").split(": ",1)
+        return f"🛡️ **{symbol}** · recovery · {detail}"
     if text.startswith("Inventory guard "):
         subject,detail=text.removeprefix("Inventory guard ").split(": ",1)
         symbol,side=subject.split()
