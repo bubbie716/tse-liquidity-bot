@@ -54,6 +54,7 @@ class Engine:
         self._futures_fill_wait={}
         self._futures_expected=None
         self._futures_unconfirmed={}
+        self._futures_reconcile_probe=None
         self._metadata_day=None
         self.credit_sample_at=-1e9
         self._lock_intent={}
@@ -402,13 +403,21 @@ class Engine:
         twice. Unresolved orders remain reserved on their own side.
         """
         symbol=self.cfg["futures_symbol"]
-        if symbol not in self.positions or symbol not in positions: return
+        if symbol not in self.positions or symbol not in positions:
+            self._futures_reconcile_probe=None
+            return
         prior=self.positions[symbol]
         reported=positions[symbol]
         expected=self._futures_expected if self._futures_expected is not None else prior
         fresh={o.id:o for o in normalized if o.symbol==symbol}
         previous={o.id:o for o in self.orders if o.symbol==symbol}
         previous.update(self._futures_unconfirmed)
+        # Lock IOC execution has its own durable baseline and terminal fill
+        # confirmation in _advance_lock. The generic accumulator must not
+        # count it again if the position changed before the order disappeared.
+        lock=self.store.lock_ioc(symbol)
+        if lock:
+            previous.pop(lock[0],None)
         unresolved={}
         observed=False
         for old in previous.values():
@@ -449,6 +458,50 @@ class Engine:
         # Exact net match clears the directional reservation, including two
         # opposing fills. Unknown terminal orders remain reserved until read.
         self._futures_expected=expected if tracking and (unresolved or expected!=reported) else None
+        self._watch_futures_reconciliation(symbol,fresh,reported,observed,lock)
+
+    def _watch_futures_reconciliation(self,symbol,fresh,reported,observed,lock):
+        """Resolve only stale arithmetic, never unknown execution outcomes.
+
+        After terminal confirmations, independent full snapshots can still
+        disagree with our local fill sum (non-atomic reads). While reducing
+        inventory, accept a stable exchange position only if both bounds
+        support the same reducing direction and no order/mutation is pending.
+        """
+        expected=self._futures_expected
+        cap=self.cfg.get("futures_position_limit",5)
+        target=self._recovery_target()
+        same_reducing_side=(expected is not None and
+            ((reported>target and expected>target) or
+             (reported<-target and expected<-target)))
+        eligible=(self.mode=="quoting" and self.cfg.get("inventory_recovery_enabled",True)
+            and symbol not in self.paused_symbols and not self.maintenance_stage()
+            and same_reducing_side and abs(expected-reported)<=1
+            and (abs(reported)>=cap or self._recovery_latch is not None)
+            and not fresh and not self._futures_unconfirmed and not lock
+            and not any(self.store.managed().get(oid,(None,None))[0]==symbol for oid in self._recent_ack)
+            and not self.store.uncertain()
+            and symbol not in self._lock_intent and not observed)
+        if not eligible:
+            self._futures_reconcile_probe=None
+            return
+        now=time.monotonic()
+        probe=self._futures_reconcile_probe
+        # Require continuous, fresh snapshots over thirty seconds, not a
+        # timer that expires while the API is down or the bot is asleep.
+        max_gap=max(3,self.cfg["poll_seconds"]*4)
+        if probe is None or probe[:2]!=(expected,reported) or now-probe[3]>max_gap:
+            self._futures_reconcile_probe=(expected,reported,now,now,1)
+            LOG.warning("Futures reconciliation monitoring %s: expected %+d, exchange %+d; no active or unresolved orders",symbol,expected,reported)
+            return
+        _,_,start,last,count=probe
+        if now<=last: return
+        self._futures_reconcile_probe=(expected,reported,start,now,count+1)
+        if now-start>=30 and count+1>=3:
+            LOG.warning("Futures reconciliation recovered %s: stable exchange position %+d (local expected %+d); inventory reduction only",symbol,reported,expected)
+            self._futures_expected=None
+            self._futures_fill_wait={}
+            self._futures_reconcile_probe=None
 
     def _inventory_capacity(self,ins,side,old=None):
         if ins.kind!="futures": return None
@@ -644,6 +697,10 @@ class Engine:
     async def _submit(self,ins,side,price,qty,old=None,seed=False,lock_baseline=None,recovery=False):
         # Final independent price and operator guard before any order mutation.
         if ins.symbol in self.paused_symbols or self.mode not in ("quoting","liquidating") or self.maintenance_stage():
+            return False
+        if lock_baseline is not None and (self._futures_unconfirmed or self._futures_expected is not None
+                or self._futures_fill_wait or self.positions.get(ins.symbol)!=lock_baseline
+                or not self._lock_params_ok(ins,side,price,lock_baseline)):
             return False
         if not self._inventory_ok(ins,side,qty,old):
             self._inventory_notice(ins,side,self._inventory_capacity(ins,side,old))
@@ -941,7 +998,10 @@ class Engine:
         if not lower<=price<=upper or price<=ZERO: return False
         next_pos=position+(1 if side=="buy" else -1)
         cap=min(self.cfg.get("lock_shift_max_position",5),self.cfg.get("futures_position_limit",5))
-        return (abs(next_pos)<=cap or abs(next_pos)<abs(position))
+        # Leave one slot below the actual inventory cap for passive quoting.
+        # Still respect a separately configured, tighter lock-shift cap.
+        headroom=min(cap,self.cfg.get("futures_position_limit",5)-1)
+        return abs(next_pos)<=headroom or abs(next_pos)<abs(position)
 
     def _credit_fresh(self,key):
         return (0<=time.monotonic()-self.credit_sample_at<=self.cfg.get("tenure_max_age_seconds",15)
@@ -996,7 +1056,9 @@ class Engine:
         if not self._lock_params_ok(ins,take,top,pos):
             lo,hi=self.guard.bounds(ins)
             if not lo<=top<=hi: return block("price outside anchor/rolling collar")
-            return block(f"position {pos:+d}; taking would exceed active position limit")
+            return block(f"position {pos:+d}; taking would consume required inventory headroom")
+        if self._futures_unconfirmed or self._futures_expected is not None or self._futures_fill_wait:
+            return block("fill/position reconciliation pending")
         existing=[o for o in self.orders if o.symbol==ins.symbol]
         if any(o.status not in ("open","partial") or o.id in self._cancel_pending for o in existing):
             return block("order reconciliation pending")
@@ -1062,6 +1124,8 @@ class Engine:
             for o in existing:
                 if o.status in ("open","partial"): await self._cancel(o)
             return True
+        if self._futures_unconfirmed or self._futures_expected is not None or self._futures_fill_wait:
+            return abort("fill/position reconciliation pending")
         # Confirm all prior quotes actually terminated without a race fill.
         results=await asyncio.gather(*(self.api.order(oid) for oid in intent["ids"]))
         if any(str(r.get("status","")).lower() not in ("cancelled","canceled","expired") for r in results):
@@ -1454,6 +1518,9 @@ class Engine:
         for side,label,at_limit in (("buy","BID",high>=limit),("sell","ASK",low<=-limit)):
             if at_limit or any(o.symbol==s and o.side==side for o in self._futures_unconfirmed.values()): blocked.append(label)
         waiting=" · fill/position confirmation pending" if self._futures_fill_wait or self._futures_unconfirmed else ""
+        if self._futures_reconcile_probe:
+            expected,reported,start,_,_=self._futures_reconcile_probe
+            waiting+=f" · watchdog {min(30,int(time.monotonic()-start))}/30s (expected {expected:+d}, exchange {reported:+d})"
         return f"{p:+d} / ±{limit} · working +{buys}/-{sells}"+(" · blocked "+"/".join(blocked) if blocked else "")+waiting
 
     def _cooldown_report(self):
