@@ -6,7 +6,7 @@ import logging
 import os
 from pathlib import Path
 import signal
-from datetime import time as clocktime
+from datetime import date, time as clocktime
 from zoneinfo import ZoneInfo
 from .api import TSE
 from .store import Store
@@ -56,17 +56,22 @@ def load_config(path):
     if not isinstance(cfg["bond_seed_cooldown_seconds"],(int,float)) or cfg["bond_seed_cooldown_seconds"]<10:
         raise ValueError("bond_seed_cooldown_seconds must be >=10")
     # Existing deployment config is intentionally preserved by GitHub Actions.
-    defaults={"tenure_poll_seconds":5,"tenure_stall_seconds":20,"tenure_max_age_seconds":15,
+    defaults={"tenure_poll_seconds":3,"tenure_stall_seconds":12,"tenure_max_age_seconds":15,
               "tenure_repost_enabled":True,"repost_cooldown_seconds":30,"repost_daily_limit":240,
               "lock_shift_enabled":False,"lock_shift_daily_limit":21,"lock_shift_cooldown_seconds":60,
-              "lock_shift_max_position":5}
+              "lock_shift_max_position":5,
+              "daily_price_collar":cfg["price_collar"],"daily_price_collars":{},
+              "bond_seed_collars":{},"daily_reference_overrides":{},
+              "chase_move_limit":4,"chase_window_seconds":20,"chase_cooldown_seconds":60}
     for k,v in defaults.items(): cfg.setdefault(k,v)
     for k in ("tenure_repost_enabled","lock_shift_enabled"):
         if not isinstance(cfg[k],bool): raise ValueError(f"{k} must be boolean")
     for key,lo,hi in (("tenure_poll_seconds",2,30),("tenure_stall_seconds",10,300),
                       ("tenure_max_age_seconds",5,120),("repost_cooldown_seconds",10,3600),
                       ("repost_daily_limit",0,1000),("lock_shift_daily_limit",0,100),
-                      ("lock_shift_cooldown_seconds",20,3600),("lock_shift_max_position",1,35)):
+                      ("lock_shift_cooldown_seconds",20,3600),("lock_shift_max_position",1,35),
+                      ("chase_move_limit",2,20),("chase_window_seconds",5,120),
+                      ("chase_cooldown_seconds",10,600)):
         if type(cfg[key]) is not int or not lo<=cfg[key]<=hi:
             raise ValueError(f"{key} must be an integer between {lo} and {hi}")
     if cfg["tenure_max_age_seconds"]<2*cfg["tenure_poll_seconds"] or cfg["tenure_stall_seconds"]<2*cfg["tenure_poll_seconds"]:
@@ -75,6 +80,21 @@ def load_config(path):
     # exactly these three; upgrades of that default stay in that universe.
     if not cfg["bond_symbols"]:
         cfg["bond_symbols"]=["FRB27_06","FRB27_07","TSEGS_S1"]
+    selected={cfg["futures_symbol"],*cfg["bond_symbols"]}
+    if not 0<dec(cfg["daily_price_collar"])<=dec("0.1"):
+        raise ValueError("daily_price_collar must be >0 and <=0.1")
+    for key,allowed in (("daily_price_collars",selected),("bond_seed_collars",set(cfg["bond_symbols"]))):
+        mapping=cfg[key]
+        if not isinstance(mapping,dict) or any(k not in allowed or not 0<dec(v)<=dec("0.1") for k,v in mapping.items()):
+            raise ValueError(f"Invalid {key}: use selected symbols and collars >0 and <=0.1")
+    overrides=cfg["daily_reference_overrides"]
+    if not isinstance(overrides,dict):
+        raise ValueError("daily_reference_overrides must be an object")
+    for symbol,entry in overrides.items():
+        if symbol not in selected or not isinstance(entry,dict) or set(entry)!={"et_date","reference"}:
+            raise ValueError("Invalid daily_reference_overrides entry")
+        if date.fromisoformat(entry["et_date"]).isoformat()!=entry["et_date"] or not dec(entry["reference"]).is_finite() or dec(entry["reference"])<=0:
+            raise ValueError("Invalid daily reference date or price")
     return cfg
 
 async def main(args, cfg, db):

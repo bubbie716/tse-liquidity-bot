@@ -15,6 +15,7 @@ from .api import APIError
 from .live_logs import fill_line, live_log_loop
 from .terminal_mirror import clean
 from .tenure import TenureMonitor, top_depth, credits
+from .guards import PriceGuard
 
 LOG = logging.getLogger(__name__)
 
@@ -40,6 +41,10 @@ class Engine:
         self.log_api=log_api or api
         self.tenure_api=tenure_api or self.log_api
         self.tenure=TenureMonitor()
+        self.guard=PriceGuard(store,cfg)
+        self.paused_symbols=set(self.store.get("paused_symbols",[]))
+        self._lock_notices={}
+        self._metadata_day=None
         self.credit_sample_at=-1e9
         self._lock_intent={}
         self.cycle_times=deque(maxlen=120)
@@ -139,9 +144,12 @@ class Engine:
         return False
 
     async def refresh_metadata(self):
-        if not self.instruments or time.monotonic()-self.metadata_at >= self.cfg["metadata_seconds"]:
+        if not self.instruments or self._metadata_day!=day() or time.monotonic()-self.metadata_at >= self.cfg["metadata_seconds"]:
             self.instruments=await self.api.instruments(self.cfg)
             self.metadata_at=time.monotonic()
+            self._metadata_day=day()
+            for ins in self.instruments.values():
+                self.guard.anchor(ins,self._metadata_day)
         if not self.instruments:
             raise ValueError("No eligible instruments with valid reference prices")
 
@@ -185,13 +193,13 @@ class Engine:
         if not self.live or self.mode!="quoting":
             self.tenure.reset()
             return
-        events=self.tenure.update(self.orders,self.books,day(),self.projections,
+        events=self.tenure.update([o for o in self.orders if o.symbol not in self.paused_symbols],self.books,day(),self.projections,
                                   self.credit_sample_at,time.monotonic(),
-                                  self.cfg.get("tenure_stall_seconds",20),self.cfg.get("tenure_max_age_seconds",15))
+                                  self.cfg.get("tenure_stall_seconds",12),self.cfg.get("tenure_max_age_seconds",15))
         for (sym,side),outcome,delta in events:
             label="BID" if side=="buy" else "ASK"
             if outcome=="recovered":
-                LOG.info("Tenure recovered %s %s +%s",sym,label,delta)
+                LOG.info("Tenure recovered %s %s +%.2f",sym,label,delta)
             else:
                 LOG.info("Tenure stalled after repost %s %s",sym,label)
 
@@ -255,7 +263,12 @@ class Engine:
                     self._recent_ack.pop(oid)
                     self.store.seen(oid)
                 else:
-                    record=await self.api.order(oid)
+                    try:
+                        record=await self.api.order(oid)
+                    except APIError as exc:
+                        if exc.status==404 and 0<=time.time()-ts<=30:
+                            raise ReconciliationPending(f"Accepted order not yet visible: {oid}") from None
+                        raise
                     if record.get("status") in ("filled","cancelled","canceled","rejected","expired"):
                         self._recent_ack.pop(oid)
                         self.store.seen(oid)
@@ -351,6 +364,13 @@ class Engine:
         return True
 
     async def _submit(self,ins,side,price,qty,old=None,seed=False,lock_baseline=None):
+        # Final independent price and operator guard before any order mutation.
+        if ins.symbol in self.paused_symbols or self.mode not in ("quoting","liquidating") or self.maintenance_stage():
+            return False
+        lo,hi=self.guard.bounds(ins,seed=seed)
+        if not lo<=price<=hi or self.guard.active(ins.symbol) and (seed or lock_baseline is not None):
+            LOG.warning("Price protection blocked submission %s %s @ %s",ins.symbol,side,price)
+            return False
         if self.live:
             action="lock_shift" if lock_baseline is not None else ("seed" if seed else ("replace" if old else "create"))
             token=self.store.begin(action,ins.symbol,{"old_id":old.id if old else None,"side":side,"price":str(price),"qty":qty})
@@ -398,7 +418,13 @@ class Engine:
     async def _cancel(self,o):
         if self.live:
             if time.monotonic()-self._cancel_pending.get(o.id,-1e9)>5:
-                await self.api.cancel(o.id)
+                try:
+                    await self.api.cancel(o.id)
+                except APIError as exc:
+                    if exc.status!=404: raise
+                    self._cancel_pending[o.id]=time.monotonic()
+                    LOG.info("Cancel raced order visibility %s %s",o.symbol,o.side)
+                    return
                 self._cancel_pending[o.id]=time.monotonic()
                 LOG.info("LIVE cancel %s %s @ %s",o.symbol,o.side,o.price)
             # Retain until confirmed gone; don't place a competing order yet.
@@ -427,12 +453,19 @@ class Engine:
                     await self._cancel(active)
                 return True
             # Don't issue another order on this symbol until terminal and a new position read.
-            detail=await self.api.order(oid)
+            try:
+                detail=await self.api.order(oid)
+            except APIError as exc:
+                if exc.status==404 and 0<=time.time()-attempted<=30: return True
+                raise
             if str(detail.get("status")).lower() in ("filled","cancelled","canceled","rejected","expired"):
                 self.store.finish_seed(s)
                 LOG.info("%s seed result: %s, filled %s",s,detail.get("status"),detail.get("filled_qty","unknown"))
             return True
-        if self.mode!="quoting" or not self.cfg.get("auto_seed_bonds",True):
+        if self.mode!="quoting" or s in self.paused_symbols or not self.cfg.get("auto_seed_bonds",True):
+            return False
+        if self.guard.active(s):
+            self._seed_notice(s,"bidding-war cooldown; inventory acquisition suspended")
             return False
         if self.positions.get(s,0)>0:
             self._seed_notices.pop(s,None)
@@ -446,11 +479,11 @@ class Engine:
         if b.bid is not None and b.bid>=b.ask:
             self._seed_notice(s,"crossed book; waiting")
             return False
-        cap=floor_tick(ins.ref*(1+dec(self.cfg["price_collar"])),ins.tick)
-        # Some bond books round displayed asks; at most one extra tick, under existing collar.
+        lower,cap=self.guard.bounds(ins,seed=True)
+        # Both the rolling acquisition collar and fixed daily band apply.
         limit=min(ceil_tick(b.ask,ins.tick)+ins.tick,cap)
-        if limit<b.ask:
-            self._seed_notice(s,"best ask outside price collar; working passive bid")
+        if limit<b.ask or b.ask<lower or not lower<=limit<=cap:
+            self._seed_notice(s,f"best ask outside acquisition/daily band ({lower:.2f}–{cap:.2f}); working passive bid")
             return False
         existing=[o for o in self.orders if o.symbol==s]
         # Account for the existing buy's reserved cash before deciding to cancel it.
@@ -464,7 +497,7 @@ class Engine:
                 if o.status in ("open","partial"):
                     await self._cancel(o)
             return True
-        if self.maintenance_stage() or self.mode!="quoting":
+        if self.maintenance_stage() or self.mode!="quoting" or s in self.paused_symbols or self.guard.active(s):
             return True
         self.store.seed_attempt(s)
         if self.live:
@@ -488,8 +521,7 @@ class Engine:
     def _lock_params_ok(self,ins,side,price,position):
         if ins.kind!="futures" or ins.symbol!=self.cfg["futures_symbol"]:
             return False
-        lower=ceil_tick(ins.ref*(1-dec(self.cfg["price_collar"])),ins.tick)
-        upper=floor_tick(ins.ref*(1+dec(self.cfg["price_collar"])),ins.tick)
+        lower,upper=self.guard.bounds(ins)
         if not lower<=price<=upper or price<=ZERO: return False
         next_pos=position+(1 if side=="buy" else -1)
         cap=self.cfg.get("lock_shift_max_position",5)
@@ -499,45 +531,71 @@ class Engine:
         return (0<=time.monotonic()-self.credit_sample_at<=self.cfg.get("tenure_max_age_seconds",15)
                 and key in credits(self.projections,day()))
 
+    def _lock_skip(self,symbol,side,reason):
+        key=(symbol,side)
+        now=time.monotonic()
+        last=self._lock_notices.get(key)
+        if not last or last[0]!=reason or now-last[1]>=60:
+            self._lock_notices[key]=(reason,now)
+            LOG.info("Lock shift blocked %s %s: %s",symbol,side,reason)
+
     async def _prepare_lock(self,ins,old):
         """A deliberate one-unit IOC, only after a verified failed repost.
         Cancel both of our futures quotes first so there is no self-cross and
         the subsequent signed-position check has an unambiguous baseline.
         """
-        if not self.live or not self.cfg.get("lock_shift_enabled",False) or self.mode!="quoting" or self.maintenance_stage():
-            return False
         key=(ins.symbol,old.side)
-        if self.tenure.failed.get(key)!=old.id or not self.tenure.stalled(key,old) or not self._credit_fresh(key):
+        if self.tenure.failed.get(key)!=old.id or not self.tenure.stalled(key,old):
             return False
+        def block(reason):
+            self._lock_skip(ins.symbol,old.side,reason)
+            return False
+        if not self.live or not self.cfg.get("lock_shift_enabled",False):
+            return block("disabled")
+        if ins.kind!="futures" or ins.symbol!=self.cfg["futures_symbol"]:
+            return block("futures only")
+        if self.mode!="quoting" or self.maintenance_stage() or ins.symbol in self.paused_symbols:
+            return block("market paused")
+        if self.guard.active(ins.symbol):
+            return block("bidding-war cooldown")
+        if not self._credit_fresh(key):
+            return block("stale credit data")
         count,last=self.store.action_count("lock_shift",ins.symbol,"both")
-        if count>=self.cfg.get("lock_shift_daily_limit",21) or time.time()-last<self.cfg.get("lock_shift_cooldown_seconds",60):
-            return False
+        if count>=self.cfg.get("lock_shift_daily_limit",21):
+            return block("daily attempt cap reached")
+        if time.time()-last<self.cfg.get("lock_shift_cooldown_seconds",60):
+            return block("lock-shift cooldown")
         b=self.books[ins.symbol]
         top,depth=top_depth(b,old.side)
-        if b.bid is None or b.ask is None or b.ask-b.bid!=ins.tick or old.price!=top or old.qty!=1 or depth-old.qty!=1:
-            return False
+        if b.bid is None or b.ask is None or b.ask-b.bid!=ins.tick or old.price!=top:
+            return block("not a one-tick tied best quote")
+        if old.qty!=1 or depth-old.qty!=1:
+            return block(f"competing depth ~{max(0,depth-old.qty)}; exactly one required")
         take="sell" if old.side=="buy" else "buy"
         pos=self.positions.get(ins.symbol,0)
         if not self._lock_params_ok(ins,take,top,pos):
-            return False
+            lo,hi=self.guard.bounds(ins)
+            if not lo<=top<=hi: return block("price outside fixed/rolling collar")
+            return block(f"position {pos:+d}; taking would exceed active position limit")
         existing=[o for o in self.orders if o.symbol==ins.symbol]
         if any(o.status not in ("open","partial") or o.id in self._cancel_pending for o in existing):
-            return False
+            return block("order reconciliation pending")
         # Avoid cancelling both sides if the prospective order violates the
         # exposure/cash constraints; _affordable is checked again after cancel.
         remaining=[o for o in self.orders if o.symbol!=ins.symbol]
         saved=self.orders
         try:
             self.orders=remaining
-            if not self._affordable(ins,take,top,1): return False
+            if not self._affordable(ins,take,top,1): return block("cash or exposure cap")
         finally:
             self.orders=saved
+        self._lock_notices.pop(key,None)
         self._lock_intent[ins.symbol]={"deadline":time.monotonic()+15,"day":day(),"side":take,
             "target_side":old.side,"price":top,"baseline":pos,
             "credit":credits(self.projections,day())[key],"ids":tuple(o.id for o in existing)}
         LOG.info("Lock shift preparing %s %s @ %s",ins.symbol,take,top)
         for o in existing:
-            if self.mode!="quoting" or self.maintenance_stage(): break
+            if self.mode!="quoting" or self.maintenance_stage() or ins.symbol in self.paused_symbols: break
             await self._cancel(o)
         return True
 
@@ -551,7 +609,11 @@ class Engine:
                     await self._cancel(next(o for o in self.orders if o.id==oid))
                 if time.time()-attempted>30: raise RuntimeError("Lock-shift IOC still not terminal")
                 return True
-            detail=await self.api.order(oid)
+            try:
+                detail=await self.api.order(oid)
+            except APIError as exc:
+                if exc.status==404 and 0<=time.time()-attempted<=30: return True
+                raise
             if str(detail.get("status","")).lower() not in ("filled","cancelled","canceled","rejected","expired"):
                 if time.time()-attempted>30: raise RuntimeError("Lock-shift IOC terminal status unknown")
                 return True
@@ -572,7 +634,7 @@ class Engine:
             self._lock_intent.pop(s,None)
             LOG.info("Lock shift aborted %s: %s",s,reason)
             return True
-        if self.mode!="quoting" or self.maintenance_stage() or intent["day"]!=day() or time.monotonic()>intent["deadline"]:
+        if self.mode!="quoting" or self.maintenance_stage() or s in self.paused_symbols or self.guard.active(s) or intent["day"]!=day() or time.monotonic()>intent["deadline"]:
             return abort("expired or paused")
         existing=[o for o in self.orders if o.symbol==s]
         if existing:
@@ -604,7 +666,7 @@ class Engine:
                 or not self._lock_params_ok(ins,side,top,pos)
                 or not self._affordable(ins,side,top,1)):
             return abort("book, position, price or risk changed")
-        if self.mode!="quoting" or self.maintenance_stage() or not self._credit_fresh(key) or time.monotonic()>intent["deadline"]:
+        if self.mode!="quoting" or self.maintenance_stage() or s in self.paused_symbols or self.guard.active(s) or not self._credit_fresh(key) or time.monotonic()>intent["deadline"]:
             return abort("paused, expired or stale")
         if credits(self.projections,day())[key]>intent["credit"]:
             return abort("credit increased")
@@ -618,7 +680,9 @@ class Engine:
         return True
 
     async def _maybe_repost(self,ins,old):
-        if not self.live or not self.cfg.get("tenure_repost_enabled",True) or self.mode!="quoting":
+        if not self.live or not self.cfg.get("tenure_repost_enabled",True) or self.mode!="quoting" or ins.symbol in self.paused_symbols:
+            return False
+        if self.guard.active(ins.symbol,old.side):
             return False
         key=(ins.symbol,old.side)
         if not self.tenure.stalled(key,old) or not self._credit_fresh(key):
@@ -639,13 +703,21 @@ class Engine:
         blocked=set()
         for ins in self.instruments.values():
             if self.mode not in ("quoting","liquidating") or self.maintenance_stage(): break
+            if ins.symbol in self.paused_symbols:
+                blocked.add(ins.symbol)
+                # Reconcile already accepted IOCs; do not create new ones.
+                if self.store.lock_ioc(ins.symbol): await self._advance_lock(ins)
+                if self.store.seed_state(ins.symbol)[1]: await self._seed_bond(ins)
+                for o in [o for o in self.orders if o.symbol==ins.symbol]:
+                    if o.status in ("open","partial"): await self._cancel(o)
+                continue
             if await self._advance_lock(ins) or await self._seed_bond(ins):
                 blocked.add(ins.symbol)
         pairs=[(s,side) for s in self.instruments for side in ("buy","sell") if s not in blocked]
         pairs.sort(key=lambda k:(self.scores.get(k,ZERO),k[0]=="TXX.3"),reverse=True)
         for s,side in pairs:
             if self.mode not in ("quoting","liquidating") or self.maintenance_stage(): break
-            if s in self._lock_intent or self.store.lock_ioc(s): continue
+            if s in blocked or s in self.paused_symbols or s in self._lock_intent or self.store.lock_ioc(s): continue
             ins=self.instruments[s]
             existing=[o for o in self.orders if o.symbol==s and o.side==side]
             if len(existing)>1:
@@ -669,15 +741,33 @@ class Engine:
                 await self._cancel(old)
                 continue
             if old: qty=old.qty # retain remaining queue quantity
-            price=target(ins,self.books[s],side,old,dec(self.cfg["price_collar"])) if permitted and qty>0 else None
+            lo,hi=self.guard.bounds(ins)
+            def hold_existing():
+                if not old or not permitted or qty<=0 or not lo<=old.price<=hi: return None
+                b=self.books[s]
+                if b.bid is not None and b.ask is not None and b.bid>=b.ask: return None
+                if side=="buy" and b.ask is not None and old.price>=b.ask: return None
+                if side=="sell" and b.bid is not None and old.price<=b.bid: return None
+                return old.price
+            cooling=self.guard.active(s,side)
+            price=(hold_existing() if cooling else target(ins,self.books[s],side,old,dec(self.cfg["price_collar"]),(lo,hi))) if permitted and qty>0 else None
+            if price is not None and not cooling and self.guard.assess(s,side,price,old.price if old else None):
+                cooling=True
+                price=hold_existing()
+                # Cancel in-flight lock intent on the instrument; no new aggressive actions.
+                self._lock_intent.pop(s,None)
+                self.tenure.reset_symbol(s)
+                LOG.warning("Bidding war %s %s: %ss cooldown; %s",s,side,self.cfg.get("chase_cooldown_seconds",60),"retain only safe quote" if price is not None else "no safe resting quote")
             if price is None or not self._affordable(ins,side,price,qty,old):
                 if old: await self._cancel(old)
                 continue
             if old and price==old.price:
-                if await self._maybe_repost(ins,old) and s in self._lock_intent:
+                if not cooling and await self._maybe_repost(ins,old) and s in self._lock_intent:
                     blocked.add(s)
                 continue
-            await self._submit(ins,side,price,qty,old)
+            if s in self.paused_symbols or self.mode not in ("quoting","liquidating") or self.maintenance_stage(): continue
+            if await self._submit(ins,side,price,qty,old):
+                self.guard.record(s,side,price,old.price if old else None)
         if self.mode=="liquidating" and not any(self.positions.values()) and not self.orders:
             self.mode="paused"
 
@@ -696,16 +786,17 @@ class Engine:
             self.failures=0
             self.last_error=""
 
-    async def cancel_all(self):
+    async def cancel_all(self,symbol=None):
         if not self.live:
             p=self._paper_read()
-            count=len(p["orders"])
-            p["orders"]=[]
+            matching=[x for x in p["orders"] if symbol is None or x["symbol"]==symbol]
+            count=len(matching)
+            p["orders"]=[x for x in p["orders"] if symbol is not None and x["symbol"]!=symbol]
             self.store.set("paper",p)
-            self.orders=[]
+            self.orders=[o for o in self.orders if symbol is not None and o.symbol!=symbol]
             return f"Cancelled {count} simulated orders."
         errors=[]
-        managed=self.store.managed()
+        managed={oid:meta for oid,meta in self.store.managed().items() if symbol is None or meta[0]==symbol}
         try:
             raw=await self.api.orders_raw()
             for r in raw:
@@ -715,7 +806,7 @@ class Engine:
                     except Exception as e: errors.append(f"{oid}: {e}")
             # Wait for worker acknowledgments; check known accepted-but-not-listed too.
             for oid in self._recent_ack:
-                if oid not in {str(x["order_id"]) for x in raw}:
+                if oid in managed and oid not in {str(x["order_id"]) for x in raw}:
                     try:
                         detail=await self.api.order(oid)
                         if detail.get("status") not in ("filled","cancelled","canceled","rejected","expired"):
@@ -724,6 +815,7 @@ class Engine:
             await asyncio.sleep(1)
             still=[r for r in await self.api.orders_raw() if str(r["order_id"]) in managed]
             for oid in list(self._recent_ack):
+                if oid not in managed: continue
                 detail=await self.api.order(oid)
                 if detail.get("status") not in ("filled","cancelled","canceled","rejected","expired") and not any(str(r["order_id"])==oid for r in still):
                     still.append(detail)
@@ -733,11 +825,50 @@ class Engine:
             if still: errors.append(f"{len(still)} managed order(s) still active or pending")
         except Exception as e:
             errors.append(str(e))
-        if self.store.uncertain(): errors.append("Unknown create/replace outcome: inspect TSE manually")
+        if any(symbol is None or r[2]==symbol for r in self.store.uncertain()):
+            errors.append("Unknown create/replace outcome: inspect TSE manually")
+        if not errors:
+            self.orders=[o for o in self.orders if symbol is not None and o.symbol!=symbol]
         return "Cancellation not fully verified: "+"; ".join(errors) if errors else "No active managed orders found after cancellation."
 
     def _event(self, message):
         self.store.event(("[PAPER] " if not self.live else "")+message)
+
+    def _selected(self,symbol):
+        return symbol in self.instruments or symbol==self.cfg["futures_symbol"] or symbol in self.cfg.get("bond_symbols",[])
+
+    async def pause_symbol(self,symbol):
+        s=symbol.strip().upper()
+        if not self._selected(s): return "Unknown or unselected instrument."
+        # Set the inhibit flag before waiting for an in-flight trading cycle.
+        self.paused_symbols.add(s)
+        self.store.set("paused_symbols",sorted(self.paused_symbols))
+        async with self.lock:
+            self._lock_intent.pop(s,None)
+            self.tenure.reset_symbol(s)
+            if self.maintenance_stage()=="closed" and self.live:
+                return f"⏸️ **{s} paused** · cancellation deferred until market reopens."
+            result=await self.cancel_all(s)
+            LOG.info("Market paused %s: %s",s,result)
+            return f"⏸️ **{s} paused** · {result}\nOther markets unchanged."
+
+    async def resume_symbol(self,symbol):
+        s=symbol.strip().upper()
+        if not self._selected(s): return "Unknown or unselected instrument."
+        async with self.lock:
+            if s not in self.paused_symbols: return f"{s} is not individually paused."
+            if self.maintenance_stage() or self.maintenance_active:
+                return "Market maintenance; resume the instrument after reopening."
+            if self.live and self.store.uncertain():
+                return "Blocked by unresolved write journal; inspect exchange before resuming."
+            result=await self.cancel_all(s)
+            if result.startswith("Cancellation not fully"):
+                return f"{s} remains paused. {result}"
+            self.paused_symbols.remove(s)
+            self.store.set("paused_symbols",sorted(self.paused_symbols))
+            self.tenure.reset_symbol(s)
+            LOG.info("Market resumed %s",s)
+            return f"▶️ **{s} resumed** · {'quoting permitted' if self.mode=='quoting' else 'global mode: '+self.mode}. Price guards remain active."
 
     async def stop(self):
         was_active=self.mode!="paused" or self.resume_mode!="paused"
@@ -786,7 +917,7 @@ class Engine:
             while not self.shutdown:
                 started=time.monotonic()
                 await self.refresh_tenure()
-                await asyncio.sleep(max(0.25,self.cfg.get("tenure_poll_seconds",5)-(time.monotonic()-started)))
+                await asyncio.sleep(max(0.25,self.cfg.get("tenure_poll_seconds",3)-(time.monotonic()-started)))
         report=asyncio.create_task(reporting())
         credit_task=asyncio.create_task(tenure_reporting()) if self.live else None
         notifications=asyncio.create_task(live_log_loop(self)) if self.live else None
@@ -802,7 +933,7 @@ class Engine:
                     if self.last_error!=str(e):
                         LOG.info("Awaiting exchange reconciliation: %s",e)
                     self.last_error=str(e)
-                    self.tenure.reset()
+                    self.tenure.suspend_observations()
                     self._observed={}
                     # No new write while an acceptance is unreconciled. This is
                     # normal worker lag until the 30s timeout in _snapshot.
@@ -833,9 +964,51 @@ class Engine:
                 f"Median snapshot / cycle: {self._latency_summary()}\n"
                 f"Trading API median / p95: {self._api_latency_summary()}\n"
                 f"Lock shifts: {self.store.action_count('lock_shift',self.cfg['futures_symbol'],'both')[0]}/{self.cfg.get('lock_shift_daily_limit',21)} today ET ({'enabled' if self.cfg.get('lock_shift_enabled',False) else 'disabled'})\n"
+                f"Paused markets: {', '.join(sorted(self.paused_symbols)) or 'none'}\n"
+                f"Chase cooldowns: {self._cooldown_report()}\n"
                 f"Maintenance: {('paused; resume '+self.resume_mode+'; '+self.maintenance_notice) if self.maintenance_active else 'inactive'}\n"
                 f"Last successful cycle: {datetime.fromtimestamp(self.last_cycle,ZoneInfo('America/New_York')).strftime('%H:%M:%S ET') if self.last_cycle else 'none'}\n"
                 f"Error: {self.last_error or 'none'}")
+    def _cooldown_report(self):
+        active=[]
+        for sym in self.instruments:
+            for side in ("buy","sell"):
+                n=self.guard.remaining(sym,side)
+                if n>0: active.append(f"{sym} {'BID' if side=='buy' else 'ASK'} {int(n)+1}s")
+        return ", ".join(active) or "none"
+
+    def config_report(self):
+        c=self.cfg
+        def flag(key,default=False): return "On" if c.get(key,default) else "Off"
+        def pct(value): return f"{dec(value)*100:g}%"
+        def cash(key): return f"R${dec(c[key]):,.2f}"
+        lines=["**⚙️ Bot configuration**",
+               "**Trading**",
+               f"Budget {cash('budget')} · per market {cash('per_symbol_cap')} · reserve {cash('cash_reserve')}",
+               f"Quote ×{c['quote_quantity']} · futures shorts {flag('allow_futures_short')}",
+               f"Markets: {c['futures_symbol']}, {', '.join(c['bond_symbols'])} · bond tick {c['bond_tick']}",
+               "**Timing**",
+               f"Book {c['poll_seconds']}s · credit {c.get('tenure_poll_seconds',3)}s · stall {c.get('tenure_stall_seconds',12)}s · max credit age {c.get('tenure_max_age_seconds',15)}s",
+               f"Metadata {c['metadata_seconds']}s · standings {c['standings_seconds']}s · history {c['bounty_refresh_seconds']}s",
+               "**Bounty recovery**",
+               f"Repost {flag('tenure_repost_enabled',True)} · {c.get('repost_cooldown_seconds',30)}s cooldown · {c.get('repost_daily_limit',240)}/side/day",
+               f"Lock shift {flag('lock_shift_enabled')} · {c.get('lock_shift_daily_limit',21)}/day · {c.get('lock_shift_cooldown_seconds',60)}s cooldown · position limit {c.get('lock_shift_max_position',5)}",
+               "**Price protection**",
+               f"Rolling collar ±{pct(c['price_collar'])} · fixed ET daily collar ±{pct(c.get('daily_price_collar',c['price_collar']))}",
+               f"Chase guard: {c.get('chase_move_limit',4)} aggressive moves / {c.get('chase_window_seconds',20)}s · {c.get('chase_cooldown_seconds',60)}s cooldown",
+               f"Bond seed {flag('auto_seed_bonds',True)} · {c.get('bond_seed_cooldown_seconds',60)}s retry · default acquisition collar ±{pct(c['price_collar'])}"]
+        for label,key in (("Daily collar overrides","daily_price_collars"),("Seed collar overrides","bond_seed_collars")):
+            overrides=c.get(key,{})
+            if overrides: lines.append(label+": "+", ".join(f"{k} ±{pct(v)}" for k,v in overrides.items()))
+        for sym,v in c.get("daily_reference_overrides",{}).items():
+            lines.append(f"Anchor override: {sym} R${dec(v['reference']):.2f} ({v['et_date']} ET)")
+        lines.extend(["**Operations**",
+                      f"Maintenance {c['maintenance_start']}–{c['maintenance_end']} ({c['maintenance_timezone']}) · cancel lead {c['maintenance_cancel_lead_seconds']}s",
+                      f"Failure limit {c['max_failures']} · paper autostart {flag('auto_start_paper')}",
+                      f"Individually paused: {', '.join(sorted(self.paused_symbols)) or 'none'}",
+                      "Edit config.json and restart to change startup settings."])
+        return "\n".join(lines)
+
     def _latency_summary(self):
         def ms(xs):
             return f"{median(xs)*1000:.0f}ms" if xs else "—"
@@ -853,7 +1026,10 @@ class Engine:
         lines=["**Market book**"+(f" · snapshot {age:.1f}s ago" if age is not None else ""),
                "Market price × total qty / our price × qty · estimated competing qty"]
         for sym,book in self.books.items():
-            lines.append(f"**{sym}**")
+            ins=self.instruments[sym]
+            lo,hi=self.guard.daily_bounds(ins)
+            lines.append(f"**{sym}**"+(" · ⏸️ paused" if sym in self.paused_symbols else ""))
+            lines.append(f"Daily band R${lo:.2f}–{hi:.2f} (anchor {self.guard.anchor(ins):.2f})")
             for side,label in (("buy","BID"),("sell","ASK")):
                 best,total=top_depth(book,side)
                 own=[o for o in self.orders if o.symbol==sym and o.side==side and o.status in ("open","partial")]
@@ -865,6 +1041,8 @@ class Engine:
                 if not self.live: credit="paper; no credited tenure"
                 elif not self._credit_fresh((sym,side)): credit="credit unknown/stale"
                 icon="🟢" if own_top and total==own_top else "🟡" if own_top else "🔴"
+                remain=self.guard.remaining(sym,side)
+                if remain>0: credit=f"🛡️ cooldown {int(remain)+1}s"
                 lines.append(f"{icon} {label} {market} / {ours} · rival ~{rival} · {credit}")
         lines.append("Depth is aggregate; exact queue position isn't reported.")
         return "\n".join(lines)

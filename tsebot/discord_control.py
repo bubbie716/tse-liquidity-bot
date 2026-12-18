@@ -1,6 +1,5 @@
 """Owner-only guild-scoped Discord controls."""
 import asyncio
-import json
 import logging
 import os
 import discord
@@ -25,26 +24,33 @@ def make_client(engine):
             return False
         return True
 
-    def register(name, description, fn):
+    async def invoke(i,fn,*args):
+        if not await authorized(i): return
+        await i.response.defer(ephemeral=True)
+        try:
+            value=fn(*args)
+            if asyncio.iscoroutine(value): value=await value
+            text=str(value)
+            remaining=text[:10000]
+            while remaining:
+                cut=min(1900,len(remaining))
+                if cut<len(remaining):
+                    end=remaining.rfind("\n",0,cut)
+                    if end>0: cut=end
+                await i.followup.send(remaining[:cut],ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
+                remaining=remaining[cut:].lstrip("\n")
+            if len(text)>10000: await i.followup.send("Output truncated; inspect logs or exchange dashboard.",ephemeral=True)
+        except Exception as e:
+            await i.followup.send(f"Failed: {str(e)[:1500]}",ephemeral=True)
+
+    def register(name,description,fn):
         async def callback(i:discord.Interaction):
-            if not await authorized(i): return
-            await i.response.defer(ephemeral=True)
-            try:
-                value=fn()
-                if asyncio.iscoroutine(value): value=await value
-                text=str(value)
-                # Discord messages have a 2,000 character limit.
-                remaining=text[:10000]
-                while remaining:
-                    cut=min(1900,len(remaining))
-                    if cut<len(remaining):
-                        end=remaining.rfind("\n",0,cut)
-                        if end>0: cut=end
-                    await i.followup.send(remaining[:cut],ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
-                    remaining=remaining[cut:].lstrip("\n")
-                if len(text)>10000: await i.followup.send("Output truncated; inspect logs or exchange dashboard.",ephemeral=True)
-            except Exception as e:
-                await i.followup.send(f"Failed: {str(e)[:1500]}",ephemeral=True)
+            await invoke(i,fn)
+        tree.add_command(app_commands.Command(name=name,description=description,callback=callback),guild=guild)
+
+    def register_market(name,description,fn):
+        async def callback(i:discord.Interaction,instrument:str):
+            await invoke(i,fn,instrument)
         tree.add_command(app_commands.Command(name=name,description=description,callback=callback),guild=guild)
 
     register("start","Enable liquidity quoting in the configured mode.",engine.start)
@@ -62,7 +68,9 @@ def make_client(engine):
     register("payouts","Show latest official personal payouts in live mode.",engine.payout_report)
     register("opportunities","Rank sides by historical daily bounty payout.",engine.opportunity_report)
     register("config","Show startup configuration; edit config.json and restart to change.",
-             lambda:json.dumps(engine.cfg,indent=2))
+             engine.config_report)
+    register_market("pause","Pause and cancel managed orders for one instrument.",engine.pause_symbol)
+    register_market("resume","Resume one paused instrument; price guards still apply.",engine.resume_symbol)
 
     flush_lock=asyncio.Lock()
 

@@ -107,11 +107,11 @@ def floor_tick(x, tick):
 def ceil_tick(x, tick):
     return (x / tick).to_integral_value(rounding=ROUND_CEILING) * tick
 
-def target(ins, book, side, existing, collar):
+def target(ins, book, side, existing, collar, bounds=None):
     """Keep queue priority at top; otherwise improve by one tick if nonmarketable."""
     tick = ins.tick
-    lower = ceil_tick(ins.ref * (1 - collar), tick)
-    upper = floor_tick(ins.ref * (1 + collar), tick)
+    lower, upper = bounds if bounds is not None else (
+        ceil_tick(ins.ref * (1 - collar), tick), floor_tick(ins.ref * (1 + collar), tick))
     bid, ask = book.bid, book.ask
     if bid is None and ask is None or (bid is not None and ask is not None and bid >= ask):
         return None

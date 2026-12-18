@@ -43,6 +43,23 @@ def pretty_terminal(record, text):
     if text.startswith("Tenure stalled after repost "):
         symbol,side=text.split()[-2:]
         return f"⚠️ **{symbol} {side}** · repost did not restore credited time"
+    if text.startswith("Bidding war "):
+        subject,detail=text.removeprefix("Bidding war ").split(": ",1)
+        symbol,side=subject.split()
+        return f"🛡️ **{symbol} {'BID' if side=='buy' else 'ASK'}** · bidding-war guard · {detail}"
+    if text.startswith("Lock shift blocked "):
+        subject,detail=text.removeprefix("Lock shift blocked ").split(": ",1)
+        symbol,side=subject.split()
+        return f"⏭️ **{symbol} {'BID' if side=='buy' else 'ASK'}** · lock shift blocked · {detail}"
+    if text.startswith("Market paused "):
+        symbol,detail=text.removeprefix("Market paused ").split(": ",1)
+        return f"⏸️ **{symbol} paused** · {clean(detail)}"
+    if text.startswith("Market resumed "):
+        return f"▶️ **{text.removeprefix('Market resumed ')} resumed**"
+    if text.startswith("Cancel raced order visibility "):
+        return "⏳ **Exchange** · cancellation awaiting verification"
+    if text.startswith("Price protection blocked submission "):
+        return "🛡️ **Price protection** · "+clean(text.removeprefix("Price protection blocked submission "))
     if text.startswith("Lock shift "):
         return "🔀 **Lock shift** · "+clean(text.removeprefix("Lock shift "))
     if text.startswith("Awaiting exchange reconciliation:"):
@@ -132,7 +149,7 @@ def normalize_queued_line(text):
         return None
     # Already formatted events/mirror rows: preserve them. Redact UUIDs even in life-cycle notices.
     head=text.removeprefix("[PAPER] ").lstrip()
-    if head.startswith(("🟦","🟧","🔁","✖️","🛒","⏳","✅","ℹ️","⚠️","❌","📊","🧹","🛑","🟢","🔴","🏆","🤖","▶️","⏸️","🌙","☀️","🔍","🔀")):
+    if head.startswith(("🟦","🟧","🔁","✖️","🛒","⏳","✅","ℹ️","⚠️","❌","📊","🧹","🛑","🟢","🔴","🏆","🤖","▶️","⏸️","🌙","☀️","🔍","🔀","🛡️","⏭️")):
         # Old raw warnings were prefixed but not formatted: translate if they look like a raw cycle.
         if head.startswith("⚠️ Cycle failed ("):
             raw=head.removeprefix("⚠️ ")

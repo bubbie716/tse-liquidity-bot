@@ -24,8 +24,8 @@
   "maintenance_cancel_lead_seconds": 60,
   "auto_seed_bonds": true,
   "bond_seed_cooldown_seconds": 60,
-  "tenure_poll_seconds": 5,
-  "tenure_stall_seconds": 20,
+  "tenure_poll_seconds": 3,
+  "tenure_stall_seconds": 12,
   "tenure_max_age_seconds": 15,
   "tenure_repost_enabled": true,
   "repost_cooldown_seconds": 30,
@@ -33,5 +33,12 @@
   "lock_shift_enabled": false,
   "lock_shift_daily_limit": 21,
   "lock_shift_cooldown_seconds": 60,
-  "lock_shift_max_position": 5
+  "lock_shift_max_position": 5,
+  "daily_price_collar": "0.025",
+  "daily_price_collars": {},
+  "bond_seed_collars": {},
+  "daily_reference_overrides": {},
+  "chase_move_limit": 4,
+  "chase_window_seconds": 20,
+  "chase_cooldown_seconds": 60
 }

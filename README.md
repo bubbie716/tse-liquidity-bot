@@ -149,3 +149,7 @@ See [GITHUB-DEPLOY.md](GITHUB-DEPLOY.md) for the private-repository workflow, TR
 - tsebot/discord_control.py — owner-only slash commands and formatted live notifications.
 - tsebot/__main__.py — CLI, configuration, process locking, shutdown.
 - tests/test_bot.py — offline mocked-exchange and pricing tests.
+
+## Price protection update
+
+See [GUARD-UPGRADE.md](GUARD-UPGRADE.md) for the persistent daily price band, bidding-war cooldown, per-instrument pause/resume, and upgrade instructions.
