@@ -59,7 +59,7 @@ def load_config(path):
     defaults={"tenure_poll_seconds":3,"tenure_stall_seconds":12,"tenure_max_age_seconds":15,
               "tenure_repost_enabled":True,"repost_cooldown_seconds":30,"repost_daily_limit":240,
               "lock_shift_enabled":False,"lock_shift_daily_limit":21,"lock_shift_cooldown_seconds":60,
-              "lock_shift_max_position":5,
+              "lock_shift_max_position":5,"futures_position_limit":5,
               "daily_price_collar":cfg["price_collar"],"daily_price_collars":{},
               "bond_seed_collars":{},"daily_reference_overrides":{},
               "chase_move_limit":4,"chase_window_seconds":20,"chase_cooldown_seconds":60}
@@ -70,6 +70,7 @@ def load_config(path):
                       ("tenure_max_age_seconds",5,120),("repost_cooldown_seconds",10,3600),
                       ("repost_daily_limit",0,1000),("lock_shift_daily_limit",0,100),
                       ("lock_shift_cooldown_seconds",20,3600),("lock_shift_max_position",1,35),
+                      ("futures_position_limit",1,100),
                       ("chase_move_limit",2,20),("chase_window_seconds",5,120),
                       ("chase_cooldown_seconds",10,600)):
         if type(cfg[key]) is not int or not lo<=cfg[key]<=hi:

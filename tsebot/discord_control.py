@@ -61,6 +61,7 @@ def make_client(engine):
     register("risk","Show worst-side unleveraged notional exposure.",engine.risk_report)
     register("positions","Show current selected-instrument positions.",engine.position_report)
     register("orders","Show managed working orders.",engine.order_report)
+    register("credit","Diagnose missing or stale exchange credit rows.",engine.credit_report)
     register("book","Compare our quotes, market depth and credited tenure.",engine.book_report)
     register("profit","Show NAV change since the first bot snapshot.",engine.profit_report)
     register("bounties","Show observed best-price time (not credited FIFO tenure).",engine.bounty_report)

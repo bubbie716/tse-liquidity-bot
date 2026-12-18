@@ -153,3 +153,7 @@ See [GITHUB-DEPLOY.md](GITHUB-DEPLOY.md) for the private-repository workflow, TR
 ## Price protection update
 
 See [GUARD-UPGRADE.md](GUARD-UPGRADE.md) for the persistent daily price band, bidding-war cooldown, per-instrument pause/resume, and upgrade instructions.
+
+## Futures inventory update
+
+See [INVENTORY-UPGRADE.md](INVENTORY-UPGRADE.md) for the default five-contract projected futures position limit, credit diagnostics and reconciliation behavior.

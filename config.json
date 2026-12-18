@@ -40,5 +40,6 @@
   "daily_reference_overrides": {},
   "chase_move_limit": 4,
   "chase_window_seconds": 20,
-  "chase_cooldown_seconds": 60
+  "chase_cooldown_seconds": 60,
+  "futures_position_limit": 5
 }

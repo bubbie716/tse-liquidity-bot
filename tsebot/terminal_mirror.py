@@ -47,6 +47,10 @@ def pretty_terminal(record, text):
         subject,detail=text.removeprefix("Bidding war ").split(": ",1)
         symbol,side=subject.split()
         return f"🛡️ **{symbol} {'BID' if side=='buy' else 'ASK'}** · bidding-war guard · {detail}"
+    if text.startswith("Inventory guard "):
+        subject,detail=text.removeprefix("Inventory guard ").split(": ",1)
+        symbol,side=subject.split()
+        return f"🛡️ **{symbol} {'BID' if side=='buy' else 'ASK'}** · {detail}"
     if text.startswith("Lock shift blocked "):
         subject,detail=text.removeprefix("Lock shift blocked ").split(": ",1)
         symbol,side=subject.split()

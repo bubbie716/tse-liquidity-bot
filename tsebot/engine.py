@@ -20,7 +20,9 @@ from .guards import PriceGuard
 LOG = logging.getLogger(__name__)
 
 class ReconciliationPending(RuntimeError):
-    pass
+    def __init__(self,message,symbol=None):
+        super().__init__(message)
+        self.symbol=symbol
 
 def rank_winners(winners, symbols, days=14):
     """Historical daily payout per side, missing days are zero (no payout)."""
@@ -44,6 +46,10 @@ class Engine:
         self.guard=PriceGuard(store,cfg)
         self.paused_symbols=set(self.store.get("paused_symbols",[]))
         self._lock_notices={}
+        self._inventory_notices={}
+        self._futures_fill_wait={}
+        self._futures_expected=None
+        self._futures_unconfirmed={}
         self._metadata_day=None
         self.credit_sample_at=-1e9
         self._lock_intent={}
@@ -267,7 +273,7 @@ class Engine:
                         record=await self.api.order(oid)
                     except APIError as exc:
                         if exc.status==404 and 0<=time.time()-ts<=30:
-                            raise ReconciliationPending(f"Accepted order not yet visible: {oid}") from None
+                            raise ReconciliationPending(f"Accepted order not yet visible: {oid}",managed.get(oid,(None,None))[0]) from None
                         raise
                     if record.get("status") in ("filled","cancelled","canceled","rejected","expired"):
                         self._recent_ack.pop(oid)
@@ -277,7 +283,7 @@ class Engine:
                     else:
                         if time.time()-ts>30:
                             raise RuntimeError(f"Order {oid} not reconciled after 30 seconds")
-                        raise ReconciliationPending(f"Awaiting order reconciliation: {oid}")
+                        raise ReconciliationPending(f"Awaiting order reconciliation: {oid}",managed.get(oid,(None,None))[0])
             for r in raw:
                 oid=str(r["order_id"])
                 if oid not in managed:
@@ -293,6 +299,11 @@ class Engine:
             portfolio, positions, *books=await asyncio.gather(
                 self.api.portfolio(),self.api.positions(self.instruments),
                 *(self.api.book(self.instruments[s]) for s in symbols))
+            # An order can vanish or shrink before its fill reaches the
+            # positions endpoint. Keep the affected side inhibited until
+            # its reported position catches up (or a terminal read confirms
+            # cancellation without a newly observed fill).
+            await self._reconcile_futures_fills(normalized,positions)
             self.orders=normalized
             self.positions=positions
             self.store.sync_log_positions(positions)
@@ -332,7 +343,97 @@ class Engine:
             details[s]=exposure(i,self.positions.get(s,0),[o for o in orders if o.symbol==s])
         return details
 
+    async def _reconcile_futures_fills(self,normalized,positions):
+        """Keep a conservative position bound when a fill precedes portfolio updates.
+
+        Orders and positions are non-atomic. Compare observed net fills, rather
+        than assuming an absent order is cancelled or counting offsetting fills
+        twice. Unresolved orders remain reserved on their own side.
+        """
+        symbol=self.cfg["futures_symbol"]
+        if symbol not in self.positions or symbol not in positions: return
+        prior=self.positions[symbol]
+        reported=positions[symbol]
+        expected=self._futures_expected if self._futures_expected is not None else prior
+        fresh={o.id:o for o in normalized if o.symbol==symbol}
+        previous={o.id:o for o in self.orders if o.symbol==symbol}
+        previous.update(self._futures_unconfirmed)
+        unresolved={}
+        observed=False
+        for old in previous.values():
+            new=fresh.get(old.id)
+            if new is not None:
+                filled=max(0,old.qty-new.qty)
+            else:
+                try:
+                    detail=await self.api.order(old.id)
+                except APIError as exc:
+                    if exc.status!=404: raise
+                    detail={}
+                status=str(detail.get("status","")).lower()
+                if status=="filled":
+                    filled=old.qty
+                elif status in ("cancelled","canceled","expired","rejected"):
+                    if "original_qty" in detail and "filled_qty" in detail:
+                        remaining=integer(detail["original_qty"])-integer(detail["filled_qty"])
+                        if remaining<0: raise RuntimeError("Invalid terminal futures fill quantity")
+                        filled=max(0,old.qty-remaining)
+                    elif old.qty==1 and old.status!="partial":
+                        filled=0 # no fractional fills in a one-contract cancellation
+                    else:
+                        unresolved[old.id]=old
+                        continue
+                else:
+                    unresolved[old.id]=old
+                    continue
+            if filled:
+                observed=True
+                expected+=filled if old.side=="buy" else -filled
+        tracking=observed or bool(unresolved) or self._futures_expected is not None
+        self._futures_unconfirmed=unresolved
+        self._futures_fill_wait={}
+        if tracking and expected!=reported:
+            side="buy" if expected>reported else "sell"
+            self._futures_fill_wait[(symbol,side)]=expected
+        # Exact net match clears the directional reservation, including two
+        # opposing fills. Unknown terminal orders remain reserved until read.
+        self._futures_expected=expected if tracking and (unresolved or expected!=reported) else None
+
+    def _inventory_capacity(self,ins,side,old=None):
+        if ins.kind!="futures": return None
+        cap=self.cfg.get("futures_position_limit",5)
+        if ins.symbol not in self.positions:
+            return 0
+        pos=self.positions[ins.symbol]
+        # A disappearing order with unknown terminal state cannot be recycled.
+        if any(o.symbol==ins.symbol and o.side==side for o in self._futures_unconfirmed.values()):
+            return 0
+        # Use the more conservative position bound when verified fills have
+        # not yet appeared in the positions response; never net resting sides.
+        expected=self._futures_fill_wait.get((ins.symbol,side),pos)
+        pos=max(pos,expected) if side=="buy" else min(pos,expected)
+        reserved=sum(o.qty for o in self.orders if o.symbol==ins.symbol and o.side==side
+                     and (old is None or o.id!=old.id))
+        return max(0,(cap-pos if side=="buy" else cap+pos)-reserved)
+
+    def _inventory_ok(self,ins,side,qty,old=None):
+        capacity=self._inventory_capacity(ins,side,old)
+        return capacity is None or 0<qty<=capacity
+
+    def _inventory_notice(self,ins,side,capacity):
+        key=(ins.symbol,side)
+        if capacity==0:
+            reason="waiting for fill/position confirmation" if key in self._futures_fill_wait or any(o.symbol==ins.symbol and o.side==side for o in self._futures_unconfirmed.values()) else "net position / outstanding order cap"
+            if self._inventory_notices.get(key)!=reason:
+                self._inventory_notices[key]=reason
+                LOG.info("Inventory guard %s %s: %s (position %+d, limit ±%d)",ins.symbol,side,reason,
+                         self.positions.get(ins.symbol,0),self.cfg.get("futures_position_limit",5))
+        elif key in self._inventory_notices:
+            self._inventory_notices.pop(key,None)
+            LOG.info("Inventory guard %s %s: quoting eligible again",ins.symbol,side)
+
     def _affordable(self, ins, side, price, qty, old=None):
+        if not self._inventory_ok(ins,side,qty,old): return False
         remaining=[o for o in self.orders if not old or o.id!=old.id]
         candidate=Order("new",ins.ident,ins.symbol,side,price,qty)
         # Do not quote a price crossing another owned order, regardless of book lag.
@@ -367,6 +468,9 @@ class Engine:
         # Final independent price and operator guard before any order mutation.
         if ins.symbol in self.paused_symbols or self.mode not in ("quoting","liquidating") or self.maintenance_stage():
             return False
+        if not self._inventory_ok(ins,side,qty,old):
+            self._inventory_notice(ins,side,self._inventory_capacity(ins,side,old))
+            return False
         lo,hi=self.guard.bounds(ins,seed=seed)
         if not lo<=price<=hi or self.guard.active(ins.symbol) and (seed or lock_baseline is not None):
             LOG.warning("Price protection blocked submission %s %s @ %s",ins.symbol,side,price)
@@ -390,6 +494,12 @@ class Engine:
                     if seed and exc.status in (400,422):
                         LOG.warning("%s inventory seed rejected (HTTP %s); passive bid will continue.",ins.symbol,exc.status)
                         return False
+                    if old and exc.status==400:
+                        # A 400 is benign only with independent terminal confirmation.
+                        detail=await self.api.order(old.id)
+                        if str(detail.get("status","")).lower() in ("filled","cancelled","canceled","expired","rejected"):
+                            LOG.info("Replace raced a fill/cancel; will refresh %s",old.id)
+                            return False
                     if old and exc.status in (404,409):
                         LOG.info("Replace raced a fill/cancel; will refresh %s",old.id)
                         return
@@ -421,7 +531,11 @@ class Engine:
                 try:
                     await self.api.cancel(o.id)
                 except APIError as exc:
-                    if exc.status!=404: raise
+                    if exc.status==400:
+                        detail=await self.api.order(o.id)
+                        if str(detail.get("status","")).lower() not in ("filled","cancelled","canceled","expired","rejected"):
+                            raise exc
+                    elif exc.status!=404: raise
                     self._cancel_pending[o.id]=time.monotonic()
                     LOG.info("Cancel raced order visibility %s %s",o.symbol,o.side)
                     return
@@ -524,7 +638,7 @@ class Engine:
         lower,upper=self.guard.bounds(ins)
         if not lower<=price<=upper or price<=ZERO: return False
         next_pos=position+(1 if side=="buy" else -1)
-        cap=self.cfg.get("lock_shift_max_position",5)
+        cap=min(self.cfg.get("lock_shift_max_position",5),self.cfg.get("futures_position_limit",5))
         return (abs(next_pos)<=cap or abs(next_pos)<abs(position))
 
     def _credit_fresh(self,key):
@@ -532,11 +646,15 @@ class Engine:
                 and key in credits(self.projections,day()))
 
     def _lock_skip(self,symbol,side,reason):
-        key=(symbol,side)
+        # Quantities change rapidly; normalize the reason rather than logging
+        # every change from competing depth 2 to 3 (or position 5 to 6).
+        category=("depth" if reason.startswith("competing depth") else
+                  "position" if reason.startswith("position ") else reason)
+        key=(symbol,side,category)
         now=time.monotonic()
-        last=self._lock_notices.get(key)
-        if not last or last[0]!=reason or now-last[1]>=60:
-            self._lock_notices[key]=(reason,now)
+        last=self._lock_notices.get(key,-1e9)
+        if now-last>=60:
+            self._lock_notices[key]=now
             LOG.info("Lock shift blocked %s %s: %s",symbol,side,reason)
 
     async def _prepare_lock(self,ins,old):
@@ -553,7 +671,7 @@ class Engine:
         if not self.live or not self.cfg.get("lock_shift_enabled",False):
             return block("disabled")
         if ins.kind!="futures" or ins.symbol!=self.cfg["futures_symbol"]:
-            return block("futures only")
+            return False
         if self.mode!="quoting" or self.maintenance_stage() or ins.symbol in self.paused_symbols:
             return block("market paused")
         if self.guard.active(ins.symbol):
@@ -589,7 +707,8 @@ class Engine:
             if not self._affordable(ins,take,top,1): return block("cash or exposure cap")
         finally:
             self.orders=saved
-        self._lock_notices.pop(key,None)
+        for notice in list(self._lock_notices):
+            if notice[:2]==key: self._lock_notices.pop(notice,None)
         self._lock_intent[ins.symbol]={"deadline":time.monotonic()+15,"day":day(),"side":take,
             "target_side":old.side,"price":top,"baseline":pos,
             "credit":credits(self.projections,day())[key],"ids":tuple(o.id for o in existing)}
@@ -737,6 +856,10 @@ class Engine:
                 qty=min(qty,abs(pos))
             elif side=="sell" and (ins.kind=="bond" or not self.cfg["allow_futures_short"]):
                 qty=min(qty,max(pos,0))
+            capacity=self._inventory_capacity(ins,side,old)
+            if capacity is not None:
+                self._inventory_notice(ins,side,capacity)
+                qty=min(qty,capacity)
             if old and old.qty>qty: # quantity changes handled via cancel then fresh order
                 await self._cancel(old)
                 continue
@@ -933,7 +1056,7 @@ class Engine:
                     if self.last_error!=str(e):
                         LOG.info("Awaiting exchange reconciliation: %s",e)
                     self.last_error=str(e)
-                    self.tenure.suspend_observations()
+                    self.tenure.suspend_observations(e.symbol)
                     self._observed={}
                     # No new write while an acceptance is unreconciled. This is
                     # normal worker lag until the 30s timeout in _snapshot.
@@ -964,11 +1087,27 @@ class Engine:
                 f"Median snapshot / cycle: {self._latency_summary()}\n"
                 f"Trading API median / p95: {self._api_latency_summary()}\n"
                 f"Lock shifts: {self.store.action_count('lock_shift',self.cfg['futures_symbol'],'both')[0]}/{self.cfg.get('lock_shift_daily_limit',21)} today ET ({'enabled' if self.cfg.get('lock_shift_enabled',False) else 'disabled'})\n"
+                f"Futures inventory: {self._inventory_report()}\n"
                 f"Paused markets: {', '.join(sorted(self.paused_symbols)) or 'none'}\n"
                 f"Chase cooldowns: {self._cooldown_report()}\n"
                 f"Maintenance: {('paused; resume '+self.resume_mode+'; '+self.maintenance_notice) if self.maintenance_active else 'inactive'}\n"
                 f"Last successful cycle: {datetime.fromtimestamp(self.last_cycle,ZoneInfo('America/New_York')).strftime('%H:%M:%S ET') if self.last_cycle else 'none'}\n"
                 f"Error: {self.last_error or 'none'}")
+    def _inventory_report(self):
+        s=self.cfg["futures_symbol"]
+        limit=self.cfg.get("futures_position_limit",5)
+        if s not in self.positions: return f"unknown / ±{limit}"
+        p=self.positions[s]
+        buys=sum(o.qty for o in self.orders if o.symbol==s and o.side=="buy")
+        sells=sum(o.qty for o in self.orders if o.symbol==s and o.side=="sell")
+        blocked=[]
+        high=max(p,self._futures_fill_wait.get((s,"buy"),p))
+        low=min(p,self._futures_fill_wait.get((s,"sell"),p))
+        for side,label,at_limit in (("buy","BID",high>=limit),("sell","ASK",low<=-limit)):
+            if at_limit or any(o.symbol==s and o.side==side for o in self._futures_unconfirmed.values()): blocked.append(label)
+        waiting=" · fill/position confirmation pending" if self._futures_fill_wait or self._futures_unconfirmed else ""
+        return f"{p:+d} / ±{limit} · working +{buys}/-{sells}"+(" · blocked "+"/".join(blocked) if blocked else "")+waiting
+
     def _cooldown_report(self):
         active=[]
         for sym in self.instruments:
@@ -986,6 +1125,7 @@ class Engine:
                "**Trading**",
                f"Budget {cash('budget')} · per market {cash('per_symbol_cap')} · reserve {cash('cash_reserve')}",
                f"Quote ×{c['quote_quantity']} · futures shorts {flag('allow_futures_short')}",
+               f"Futures inventory limit: ±{c.get('futures_position_limit',5)} contracts (including same-side working and pending orders)",
                f"Markets: {c['futures_symbol']}, {', '.join(c['bond_symbols'])} · bond tick {c['bond_tick']}",
                "**Timing**",
                f"Book {c['poll_seconds']}s · credit {c.get('tenure_poll_seconds',3)}s · stall {c.get('tenure_stall_seconds',12)}s · max credit age {c.get('tenure_max_age_seconds',15)}s",
@@ -1030,6 +1170,12 @@ class Engine:
             lo,hi=self.guard.daily_bounds(ins)
             lines.append(f"**{sym}**"+(" · ⏸️ paused" if sym in self.paused_symbols else ""))
             lines.append(f"Daily band R${lo:.2f}–{hi:.2f} (anchor {self.guard.anchor(ins):.2f})")
+            effective_lo,effective_hi=self.guard.bounds(ins)
+            if effective_lo>effective_hi:
+                lines.append("🛡️ Fixed and rolling bands do not overlap; no eligible quote")
+            else:
+                lines.append(f"Eligible band R${effective_lo:.2f}–{effective_hi:.2f}")
+            if ins.kind=="futures": lines.append("Inventory "+self._inventory_report())
             for side,label in (("buy","BID"),("sell","ASK")):
                 best,total=top_depth(book,side)
                 own=[o for o in self.orders if o.symbol==sym and o.side==side and o.status in ("open","partial")]
@@ -1039,12 +1185,45 @@ class Engine:
                 market=f"R${best:.2f} ×{total}" if best is not None else "—"
                 credit=self.tenure.states.get((sym,side),"credit not observed")
                 if not self.live: credit="paper; no credited tenure"
-                elif not self._credit_fresh((sym,side)): credit="credit unknown/stale"
+                elif not self._credit_fresh((sym,side)): credit=self._credit_issue(sym,side)
                 icon="🟢" if own_top and total==own_top else "🟡" if own_top else "🔴"
                 remain=self.guard.remaining(sym,side)
                 if remain>0: credit=f"🛡️ cooldown {int(remain)+1}s"
+                elif not own and sym not in self.paused_symbols:
+                    if ins.kind=="futures" and self._inventory_capacity(ins,side)==0:
+                        credit="🛡️ inventory capped / pending reconciliation"
+                    elif effective_lo>effective_hi or target(ins,book,side,None,dec(self.cfg["price_collar"]),(effective_lo,effective_hi)) is None:
+                        credit="🛡️ no eligible in-band quote"
                 lines.append(f"{icon} {label} {market} / {ours} · rival ~{rival} · {credit}")
         lines.append("Depth is aggregate; exact queue position isn't reported.")
+        return "\n".join(lines)
+
+    def _credit_issue(self,symbol,side):
+        if not self.live: return "paper; no official credit"
+        if not 0<=time.monotonic()-self.credit_sample_at<=self.cfg.get("tenure_max_age_seconds",15):
+            return "credit feed stale/unavailable"
+        data=self.projections
+        if not isinstance(data,dict) or not isinstance(data.get("items"),list): return "invalid credit feed"
+        if data.get("et_date")!=day(): return "credit feed date mismatch"
+        if data.get("program_enabled") is False: return "bounty program disabled"
+        if data.get("payouts_enabled") is False: return "payouts disabled"
+        label="bid" if side=="buy" else "ask"
+        matches=[r for r in data["items"] if isinstance(r,dict) and r.get("symbol")==symbol and r.get("side")==label]
+        if not matches: return "no exchange credit row"
+        if (symbol,side) not in credits(data,day()): return "invalid tenure value"
+        return "credit row present"
+
+    def credit_report(self):
+        data=self.projections
+        age=time.monotonic()-self.credit_sample_at
+        lines=["**Official credit diagnostics**",
+               f"Feed: {'fresh' if 0<=age<=self.cfg.get('tenure_max_age_seconds',15) else 'stale/unavailable'}",
+               f"ET date: {data.get('et_date','—') if isinstance(data,dict) else '—'}",
+               "Missing rows are not zero and do not authorize reposts."]
+        for symbol in self.instruments:
+            lines.append(f"**{symbol}**")
+            for side,label in (("buy","BID"),("sell","ASK")):
+                lines.append(f"{label}: {self._credit_issue(symbol,side)}")
         return "\n".join(lines)
 
     def payout_report(self):

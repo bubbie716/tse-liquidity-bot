@@ -55,12 +55,12 @@ class TenureMonitor:
         self.failed.clear()
         self.states.clear()
 
-    def suspend_observations(self):
+    def suspend_observations(self,symbol=None):
         # Preserve the actual repost test across normal exchange acceptance lag.
         # Require a new post-ack observation and two fresh samples afterwards.
-        self.observations.clear()
-        self.failed.clear()
-        self.states.clear()
+        for mapping in (self.observations,self.failed,self.states):
+            for key in list(mapping):
+                if symbol is None or key[0]==symbol: mapping.pop(key,None)
 
     def reset_symbol(self,symbol):
         for mapping in (self.observations,self.probes,self.failed,self.states):
