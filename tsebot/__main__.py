@@ -12,6 +12,7 @@ from .api import TSE
 from .store import Store
 from .engine import Engine
 from .model import dec
+from .guards import ADAPTIVE_DEFAULTS
 from .terminal_mirror import TerminalMirror
 
 LOG=logging.getLogger("tsebot")
@@ -63,14 +64,14 @@ def load_config(path):
               "daily_price_collar":cfg["price_collar"],"daily_price_collars":{},
               "bond_seed_collars":{},"daily_reference_overrides":{},
               "chase_move_limit":4,"chase_window_seconds":20,"chase_cooldown_seconds":60}
-    for k,v in defaults.items(): cfg.setdefault(k,v)
-    for k in ("tenure_repost_enabled","lock_shift_enabled"):
+    for k,v in {**defaults,**ADAPTIVE_DEFAULTS}.items(): cfg.setdefault(k,v)
+    for k in ("tenure_repost_enabled","lock_shift_enabled","adaptive_price_enabled"):
         if not isinstance(cfg[k],bool): raise ValueError(f"{k} must be boolean")
     for key,lo,hi in (("tenure_poll_seconds",2,30),("tenure_stall_seconds",10,300),
                       ("tenure_max_age_seconds",5,120),("repost_cooldown_seconds",10,3600),
                       ("repost_daily_limit",0,1000),("lock_shift_daily_limit",0,100),
                       ("lock_shift_cooldown_seconds",20,3600),("lock_shift_max_position",1,35),
-                      ("futures_position_limit",1,100),
+                      ("futures_position_limit",1,100),("adaptive_confirm_seconds",60,1800),
                       ("chase_move_limit",2,20),("chase_window_seconds",5,120),
                       ("chase_cooldown_seconds",10,600)):
         if type(cfg[key]) is not int or not lo<=cfg[key]<=hi:
@@ -88,6 +89,11 @@ def load_config(path):
         mapping=cfg[key]
         if not isinstance(mapping,dict) or any(k not in allowed or not 0<dec(v)<=dec("0.1") for k,v in mapping.items()):
             raise ValueError(f"Invalid {key}: use selected symbols and collars >0 and <=0.1")
+    for key,max_value in (("adaptive_step_limit","0.10"),("adaptive_futures_max_drift","0.50"),
+                          ("adaptive_bond_max_drift","0.25"),("adaptive_stability","0.025"),
+                          ("adaptive_max_spread","0.05"),("adaptive_reference_agreement","0.05")):
+        if not 0<dec(cfg[key])<=dec(max_value):
+            raise ValueError(f"{key} must be >0 and <= {max_value}")
     overrides=cfg["daily_reference_overrides"]
     if not isinstance(overrides,dict):
         raise ValueError("daily_reference_overrides must be an object")

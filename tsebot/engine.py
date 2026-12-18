@@ -115,6 +115,7 @@ class Engine:
                     self._observed={}
                     self.tenure.reset()
                     self._lock_intent.clear()
+                    self.guard.reset_adaptation()
                     if stage=="preclose" or not self.live:
                         self.maintenance_notice=await self.cancel_all()
                     else:
@@ -594,7 +595,7 @@ class Engine:
             self._seed_notice(s,"crossed book; waiting")
             return False
         lower,cap=self.guard.bounds(ins,seed=True)
-        # Both the rolling acquisition collar and fixed daily band apply.
+        # Both the rolling acquisition collar and active anchor band apply.
         limit=min(ceil_tick(b.ask,ins.tick)+ins.tick,cap)
         if limit<b.ask or b.ask<lower or not lower<=limit<=cap:
             self._seed_notice(s,f"best ask outside acquisition/daily band ({lower:.2f}–{cap:.2f}); working passive bid")
@@ -693,7 +694,7 @@ class Engine:
         pos=self.positions.get(ins.symbol,0)
         if not self._lock_params_ok(ins,take,top,pos):
             lo,hi=self.guard.bounds(ins)
-            if not lo<=top<=hi: return block("price outside fixed/rolling collar")
+            if not lo<=top<=hi: return block("price outside anchor/rolling collar")
             return block(f"position {pos:+d}; taking would exceed active position limit")
         existing=[o for o in self.orders if o.symbol==ins.symbol]
         if any(o.status not in ("open","partial") or o.id in self._cancel_pending for o in existing):
@@ -894,6 +895,25 @@ class Engine:
         if self.mode=="liquidating" and not any(self.positions.values()) and not self.orders:
             self.mode="paused"
 
+    def _observe_adaptive_prices(self):
+        if self.mode!="quoting" or self.maintenance_active or self.maintenance_stage() or self.store.uncertain():
+            self.guard.reset_adaptation()
+            return
+        now=time.monotonic()
+        et_day=day()
+        if self._metadata_day!=et_day:
+            self.guard.reset_adaptation()
+            return
+        for sym,ins in self.instruments.items():
+            if sym in self.paused_symbols or sym not in self.books or self.store.lock_ioc(sym) or self.store.seed_state(sym)[1]:
+                self.guard.reset_adaptation(sym,"market paused or IOC pending")
+                continue
+            moved=self.guard.observe(ins,self.books[sym],self.orders,self.metadata_at,now,et_day)
+            if moved:
+                self.tenure.reset_symbol(sym)
+                self._lock_intent.pop(sym,None)
+                LOG.info("Adaptive price %s: anchor %s → %s; confirmed reference %s",sym,*moved,ins.ref)
+
     async def cycle(self):
         async with self.lock:
             started=time.monotonic()
@@ -902,6 +922,7 @@ class Engine:
             self.snapshot_times.append(self.snapshot_at-started)
             self._record_tenure()
             self._credit_events()
+            self._observe_adaptive_prices()
             if self.mode in ("quoting","liquidating"):
                 await self._quotes()
             self.last_cycle=time.time()
@@ -965,6 +986,7 @@ class Engine:
         if not self._selected(s): return "Unknown or unselected instrument."
         # Set the inhibit flag before waiting for an in-flight trading cycle.
         self.paused_symbols.add(s)
+        self.guard.reset_adaptation(s,"market paused")
         self.store.set("paused_symbols",sorted(self.paused_symbols))
         async with self.lock:
             self._lock_intent.pop(s,None)
@@ -996,6 +1018,7 @@ class Engine:
     async def stop(self):
         was_active=self.mode!="paused" or self.resume_mode!="paused"
         self.mode="paused" # immediately inhibit further submissions inside any running cycle
+        self.guard.reset_adaptation()
         self.resume_mode="paused"
         async with self.lock:
             self._observed={}
@@ -1026,7 +1049,9 @@ class Engine:
                     return result
             previous=self.mode
             self.mode="liquidating" if liquidate else "quoting"
-            if self.mode!=previous: self._event("▶️ Liquidation started." if liquidate else "▶️ Trading started.")
+            if self.mode!=previous:
+                self.guard.reset_adaptation()
+                self._event("▶️ Liquidation started." if liquidate else "▶️ Trading started.")
             self.failures=0
             return f"{'LIVE' if self.live else 'PAPER'} {self.mode} enabled."
 
@@ -1057,6 +1082,7 @@ class Engine:
                         LOG.info("Awaiting exchange reconciliation: %s",e)
                     self.last_error=str(e)
                     self.tenure.suspend_observations(e.symbol)
+                    self.guard.reset_adaptation()
                     self._observed={}
                     # No new write while an acceptance is unreconciled. This is
                     # normal worker lag until the 30s timeout in _snapshot.
@@ -1064,6 +1090,7 @@ class Engine:
                     self.failures+=1
                     self.last_error=str(e)
                     self._observed={}
+                    self.guard.reset_adaptation()
                     self.tenure.reset()
                     self._lock_intent.clear()
                     LOG.warning("Cycle failed (%d): %s",self.failures,e)
@@ -1134,7 +1161,10 @@ class Engine:
                f"Repost {flag('tenure_repost_enabled',True)} · {c.get('repost_cooldown_seconds',30)}s cooldown · {c.get('repost_daily_limit',240)}/side/day",
                f"Lock shift {flag('lock_shift_enabled')} · {c.get('lock_shift_daily_limit',21)}/day · {c.get('lock_shift_cooldown_seconds',60)}s cooldown · position limit {c.get('lock_shift_max_position',5)}",
                "**Price protection**",
-               f"Rolling collar ±{pct(c['price_collar'])} · fixed ET daily collar ±{pct(c.get('daily_price_collar',c['price_collar']))}",
+               f"Rolling collar ±{pct(c['price_collar'])} · ET anchor collar ±{pct(c.get('daily_price_collar',c['price_collar']))}",
+               f"Adaptive {flag('adaptive_price_enabled',True)} · {self.guard.option('adaptive_confirm_seconds')}s confirmation + 3 reference reads · {pct(self.guard.option('adaptive_step_limit'))} max step",
+               f"Max anchor drift: futures {pct(self.guard.option('adaptive_futures_max_drift'))} · bonds {pct(self.guard.option('adaptive_bond_max_drift'))} · manual overrides pinned",
+               f"Evidence: drift ≤{pct(self.guard.option('adaptive_stability'))} · spread ≤{pct(self.guard.option('adaptive_max_spread'))} · reference agreement ≤{pct(self.guard.option('adaptive_reference_agreement'))}",
                f"Chase guard: {c.get('chase_move_limit',4)} aggressive moves / {c.get('chase_window_seconds',20)}s · {c.get('chase_cooldown_seconds',60)}s cooldown",
                f"Bond seed {flag('auto_seed_bonds',True)} · {c.get('bond_seed_cooldown_seconds',60)}s retry · default acquisition collar ±{pct(c['price_collar'])}"]
         for label,key in (("Daily collar overrides","daily_price_collars"),("Seed collar overrides","bond_seed_collars")):
@@ -1169,10 +1199,11 @@ class Engine:
             ins=self.instruments[sym]
             lo,hi=self.guard.daily_bounds(ins)
             lines.append(f"**{sym}**"+(" · ⏸️ paused" if sym in self.paused_symbols else ""))
-            lines.append(f"Daily band R${lo:.2f}–{hi:.2f} (anchor {self.guard.anchor(ins):.2f})")
+            lines.append(f"Anchor band R${lo:.2f}–{hi:.2f} (anchor {self.guard.adaptive_anchor(ins):.2f}; opening {self.guard.anchor(ins):.2f})")
+            lines.append(f"Reference {ins.ref:.2f} · {self.guard.adaptation_status(ins)}")
             effective_lo,effective_hi=self.guard.bounds(ins)
             if effective_lo>effective_hi:
-                lines.append("🛡️ Fixed and rolling bands do not overlap; no eligible quote")
+                lines.append("🛡️ Anchor and rolling bands do not overlap; no eligible quote")
             else:
                 lines.append(f"Eligible band R${effective_lo:.2f}–{effective_hi:.2f}")
             if ins.kind=="futures": lines.append("Inventory "+self._inventory_report())

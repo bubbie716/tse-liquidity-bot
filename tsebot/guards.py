@@ -1,8 +1,28 @@
-"""Persistent fixed daily bands and bounded competitive repricing."""
+"""Persistent daily baselines, evidence-gated adaptive bands and bounded repricing."""
 from dataclasses import dataclass, field
 import time
 from .model import D, dec, ceil_tick, floor_tick
 from .store import day
+
+ADAPTIVE_DEFAULTS={
+    "adaptive_price_enabled": True,
+    "adaptive_confirm_seconds": 120,
+    "adaptive_step_limit": "0.05",
+    "adaptive_futures_max_drift": "0.25",
+    "adaptive_bond_max_drift": "0.10",
+    "adaptive_stability": "0.005",
+    "adaptive_max_spread": "0.02",
+    "adaptive_reference_agreement": "0.01",
+}
+
+@dataclass
+class Candidate:
+    ref: D
+    mid: D
+    since: float
+    last: float
+    metadata_at: float
+    reads: int = 1
 
 @dataclass
 class Chase:
@@ -16,6 +36,130 @@ class PriceGuard:
         self.cfg=cfg
         self._anchors={}
         self._chases={}
+        self._adaptive={}
+        self._candidates={}
+        self._reasons={}
+
+    def option(self,key):
+        return self.cfg.get(key,ADAPTIVE_DEFAULTS[key])
+
+    def pinned(self,ins,et_day=None):
+        override=self.cfg.get("daily_reference_overrides",{}).get(ins.symbol)
+        return bool(override and override["et_date"]==(et_day or day()))
+
+    def adaptive_enabled(self,ins,et_day=None):
+        return self.option("adaptive_price_enabled") and not self.pinned(ins,et_day)
+
+    def max_drift(self,ins):
+        return dec(self.option("adaptive_futures_max_drift" if ins.kind=="futures" else "adaptive_bond_max_drift"))
+
+    def daily_collar(self,ins):
+        return dec(self.cfg.get("daily_price_collars",{}).get(ins.symbol,self.cfg.get("daily_price_collar",self.cfg["price_collar"])))
+
+    def adaptive_anchor(self,ins,et_day=None):
+        et_day=et_day or day()
+        base=self.anchor(ins,et_day)
+        if not self.adaptive_enabled(ins,et_day):
+            return base
+        key=(et_day,ins.symbol,ins.ident)
+        if key not in self._adaptive:
+            raw=self.store.get(f"adaptive_ref:{et_day}:{ins.symbol}:{ins.ident}",{})
+            self._adaptive[key]=dec(raw["anchor"]) if raw.get("base")==str(base) else base
+        chosen=self._adaptive[key]
+        if abs(chosen/base-1)>self.max_drift(ins):
+            return base
+        return chosen
+
+    def reset_adaptation(self,symbol=None,reason=None):
+        for key in list(self._candidates):
+            if symbol is None or key[1]==symbol:
+                del self._candidates[key]
+        if symbol is None:
+            self._reasons.clear()
+        elif reason is not None:
+            self._reasons[symbol]=reason
+
+    def adaptation_status(self,ins,et_day=None):
+        if self.pinned(ins,et_day): return "manual anchor pinned"
+        if not self.option("adaptive_price_enabled"): return "adaptive disabled"
+        return self._reasons.get(ins.symbol,"awaiting fresh observation")
+
+    @staticmethod
+    def external_mid(book,orders):
+        # Conservative with non-atomic snapshots: discard complete price levels
+        # where we have any working/pending order, not just our estimated quantity.
+        own_bids={o.price for o in orders if o.side=="buy"}
+        own_asks={o.price for o in orders if o.side=="sell"}
+        if book.bid is not None and book.ask is not None and book.bid>=book.ask:
+            return None
+        bid=next((p for p,q in book.bids if p not in own_bids),None)
+        ask=next((p for p,q in book.asks if p not in own_asks),None)
+        if bid is None or ask is None or bid>=ask: return None
+        mid=(bid+ask)/2
+        return mid,(ask-bid)/mid
+
+    def observe(self,ins,book,orders,metadata_at,now,et_day=None):
+        """Move only on sustained, corroborated observations. No extra API calls.
+
+        Incomplete candidates are intentionally not persisted. Only the confirmed
+        anchor survives a restart. A repeated cached reference is one read.
+        """
+        et_day=et_day or day()
+        key=(et_day,ins.symbol,ins.ident)
+        def block(reason):
+            self.reset_adaptation(ins.symbol,reason)
+            return None
+        if not self.adaptive_enabled(ins,et_day):
+            return block("manual anchor pinned" if self.pinned(ins,et_day) else "adaptive disabled")
+        if self.active(ins.symbol):
+            return block("waiting for chase cooldown")
+        if not 0<=now-metadata_at<=self.cfg["metadata_seconds"]+max(2,self.cfg["poll_seconds"]*2):
+            return block("waiting for fresh reference")
+        base=self.anchor(ins,et_day)
+        anchor=self.adaptive_anchor(ins,et_day)
+        c=self.daily_collar(ins)
+        if anchor*(1-c)<=ins.ref<=anchor*(1+c):
+            return block("reference within band")
+        if abs(ins.ref/base-1)>self.max_drift(ins):
+            return block("reference exceeds daily adaptive drift cap")
+        ext=self.external_mid(book,[o for o in orders if o.symbol==ins.symbol])
+        if ext is None:
+            return block("waiting for two-sided external book")
+        mid,spread=ext
+        if spread>dec(self.option("adaptive_max_spread")):
+            return block("external spread too wide")
+        if abs(mid/ins.ref-1)>dec(self.option("adaptive_reference_agreement")):
+            return block("reference and external book disagree")
+        drift=dec(self.option("adaptive_stability"))
+        gap=max(5,self.cfg["poll_seconds"]*3+2)
+        candidate=self._candidates.get(key)
+        if (candidate is None or not 0<=now-candidate.last<=gap or metadata_at<candidate.metadata_at
+                or abs(ins.ref/candidate.ref-1)>drift or abs(mid/candidate.mid-1)>drift):
+            self.reset_adaptation(ins.symbol)
+            candidate=Candidate(ins.ref,mid,now,now,metadata_at)
+            self._candidates[key]=candidate
+        else:
+            candidate.last=now
+            if metadata_at>candidate.metadata_at:
+                candidate.reads+=1
+                candidate.metadata_at=metadata_at
+        elapsed=now-candidate.since
+        wait=self.option("adaptive_confirm_seconds")
+        if elapsed<wait or candidate.reads<3:
+            self._reasons[ins.symbol]=f"confirming {min(int(elapsed),wait)}/{wait}s · {min(candidate.reads,3)}/3 reference reads"
+            return None
+        step=dec(self.option("adaptive_step_limit"))
+        # Use the confirmed reference, but bound each adjustment and total
+        # displacement from the day's original anchor. Both collars still apply.
+        chosen=max(anchor*(1-step),min(anchor*(1+step),ins.ref))
+        chosen=max(base*(1-self.max_drift(ins)),min(base*(1+self.max_drift(ins)),chosen))
+        if chosen==anchor:
+            return block("daily adaptive drift cap reached")
+        self.store.set(f"adaptive_ref:{et_day}:{ins.symbol}:{ins.ident}",{"base":str(base),"anchor":str(chosen)})
+        self._adaptive[key]=chosen
+        self.reset_adaptation(ins.symbol,"anchor adjusted; reassessing")
+        return anchor,chosen
+
 
     def anchor(self,ins,et_day=None):
         et_day=et_day or day()
@@ -31,8 +175,8 @@ class PriceGuard:
         return self._anchors[key]
 
     def daily_bounds(self,ins,et_day=None):
-        collar=dec(self.cfg.get("daily_price_collars",{}).get(ins.symbol,self.cfg.get("daily_price_collar",self.cfg["price_collar"])))
-        ref=self.anchor(ins,et_day)
+        collar=self.daily_collar(ins)
+        ref=self.adaptive_anchor(ins,et_day)
         return ceil_tick(ref*(1-collar),ins.tick),floor_tick(ref*(1+collar),ins.tick)
 
     def bounds(self,ins,seed=False,et_day=None):

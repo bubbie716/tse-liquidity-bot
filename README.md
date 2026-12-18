@@ -152,7 +152,7 @@ See [GITHUB-DEPLOY.md](GITHUB-DEPLOY.md) for the private-repository workflow, TR
 
 ## Price protection update
 
-See [GUARD-UPGRADE.md](GUARD-UPGRADE.md) for the persistent daily price band, bidding-war cooldown, per-instrument pause/resume, and upgrade instructions.
+See [GUARD-UPGRADE.md](GUARD-UPGRADE.md) for the original price protection and bidding-war cooldown, per-instrument pause/resume, and upgrade history. The anchor is now adaptive by default: see [ADAPTIVE-PRICE-GUARDS.md](ADAPTIVE-PRICE-GUARDS.md) for confirmation criteria, limits and rollback.
 
 ## Futures inventory update
 
