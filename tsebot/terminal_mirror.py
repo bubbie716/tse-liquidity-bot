@@ -34,6 +34,22 @@ def pretty_terminal(record, text):
         text.startswith(("Discord log delivery failed","Log channel is outside configured guild","Discord ready as"))
     ):
         return None
+    if text.startswith("Tenure repost "):
+        _,_,symbol,side,_,price=text.split()
+        return f"🔍 **{symbol} {'BID' if side=='buy' else 'ASK'}** · stalled credit, testing repost @ {money(price)}"
+    if text.startswith("Tenure recovered "):
+        _,_,symbol,side,delta=text.split()
+        return f"✅ **{symbol} {side}** · credited time resumed ({delta}s since last sample)"
+    if text.startswith("Tenure stalled after repost "):
+        symbol,side=text.split()[-2:]
+        return f"⚠️ **{symbol} {side}** · repost did not restore credited time"
+    if text.startswith("Lock shift "):
+        return "🔀 **Lock shift** · "+clean(text.removeprefix("Lock shift "))
+    if text.startswith("Awaiting exchange reconciliation:"):
+        return "⏳ **Exchange** · waiting for accepted order confirmation"
+    if text.startswith("LIVE lock IOC "):
+        _,_,_,symbol,side,_,price,qty=text.split()
+        return f"🔀 **{symbol}** · lock-shift {side} {qty.removeprefix('x')} @ {money(price)}"
     match=ORDER.match(text)
     if match:
         mode,action,symbol,side,price,qty=match.groups()
@@ -116,7 +132,7 @@ def normalize_queued_line(text):
         return None
     # Already formatted events/mirror rows: preserve them. Redact UUIDs even in life-cycle notices.
     head=text.removeprefix("[PAPER] ").lstrip()
-    if head.startswith(("🟦","🟧","🔁","✖️","🛒","⏳","✅","ℹ️","⚠️","❌","📊","🧹","🛑","🟢","🔴","🏆","🤖","▶️","⏸️","🌙","☀️")):
+    if head.startswith(("🟦","🟧","🔁","✖️","🛒","⏳","✅","ℹ️","⚠️","❌","📊","🧹","🛑","🟢","🔴","🏆","🤖","▶️","⏸️","🌙","☀️","🔍","🔀")):
         # Old raw warnings were prefixed but not formatted: translate if they look like a raw cycle.
         if head.startswith("⚠️ Cycle failed ("):
             raw=head.removeprefix("⚠️ ")

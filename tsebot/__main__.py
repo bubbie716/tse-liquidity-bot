@@ -55,13 +55,34 @@ def load_config(path):
         raise ValueError("auto_seed_bonds must be boolean")
     if not isinstance(cfg["bond_seed_cooldown_seconds"],(int,float)) or cfg["bond_seed_cooldown_seconds"]<10:
         raise ValueError("bond_seed_cooldown_seconds must be >=10")
+    # Existing deployment config is intentionally preserved by GitHub Actions.
+    defaults={"tenure_poll_seconds":5,"tenure_stall_seconds":20,"tenure_max_age_seconds":15,
+              "tenure_repost_enabled":True,"repost_cooldown_seconds":30,"repost_daily_limit":240,
+              "lock_shift_enabled":False,"lock_shift_daily_limit":21,"lock_shift_cooldown_seconds":60,
+              "lock_shift_max_position":5}
+    for k,v in defaults.items(): cfg.setdefault(k,v)
+    for k in ("tenure_repost_enabled","lock_shift_enabled"):
+        if not isinstance(cfg[k],bool): raise ValueError(f"{k} must be boolean")
+    for key,lo,hi in (("tenure_poll_seconds",2,30),("tenure_stall_seconds",10,300),
+                      ("tenure_max_age_seconds",5,120),("repost_cooldown_seconds",10,3600),
+                      ("repost_daily_limit",0,1000),("lock_shift_daily_limit",0,100),
+                      ("lock_shift_cooldown_seconds",20,3600),("lock_shift_max_position",1,35)):
+        if type(cfg[key]) is not int or not lo<=cfg[key]<=hi:
+            raise ValueError(f"{key} must be an integer between {lo} and {hi}")
+    if cfg["tenure_max_age_seconds"]<2*cfg["tenure_poll_seconds"] or cfg["tenure_stall_seconds"]<2*cfg["tenure_poll_seconds"]:
+        raise ValueError("Tenure stall and freshness windows must cover at least two polls")
+    # Empty list in the first version meant all active bonds. The user selected
+    # exactly these three; upgrades of that default stay in that universe.
+    if not cfg["bond_symbols"]:
+        cfg["bond_symbols"]=["FRB27_06","FRB27_07","TSEGS_S1"]
     return cfg
 
 async def main(args, cfg, db):
     api=TSE(os.getenv("TSE_API_KEY",""))
     store=Store(db)
     reporting_api=TSE(api.key,max_connections=4) if args.command=="run" else None
-    engine=Engine(api,store,cfg,live=args.live,log_api=reporting_api)
+    tenure_api=TSE(api.key,max_connections=2) if args.command=="run" and args.live else None
+    engine=Engine(api,store,cfg,live=args.live,log_api=reporting_api,tenure_api=tenure_api)
     mirror=None
     mirror_task=None
     try:
@@ -162,6 +183,7 @@ async def main(args, cfg, db):
         if mirror_task:
             mirror_task.cancel()
             await asyncio.gather(mirror_task,return_exceptions=True)
+        if tenure_api: await tenure_api.close()
         if reporting_api: await reporting_api.close()
         await api.close()
         store.db.close()

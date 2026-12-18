@@ -1,6 +1,8 @@
 """HTTP adapter. Public reads and authenticated calls are deliberately separate."""
 import asyncio
 import logging
+import time
+from collections import deque
 from urllib.parse import quote
 import httpx
 from .model import D, dec, integer, rows, Instrument, Book, Order
@@ -15,6 +17,7 @@ class APIError(Exception):
 class TSE:
     def __init__(self, key="", base_url="https://market.installe.us/api/v1", max_connections=8):
         self.key = key
+        self.latencies=deque(maxlen=200)
         self.http = httpx.AsyncClient(base_url=base_url.rstrip("/")+"/", timeout=12,
                                       follow_redirects=False, limits=httpx.Limits(max_connections=max_connections))
     async def close(self):
@@ -23,10 +26,13 @@ class TSE:
         headers = {"X-API-Key": self.key} if auth else {}
         if auth and not self.key:
             raise APIError("TSE_API_KEY is missing")
+        started=time.monotonic()
         try:
             r = await self.http.request(method, path.lstrip("/"), params=params, json=data, headers=headers)
         except httpx.HTTPError as e:
             raise APIError(f"{method} {path}: {type(e).__name__}") from None
+        finally:
+            self.latencies.append(time.monotonic()-started)
         if not r.is_success:
             raise APIError(f"{method} {path}: HTTP {r.status_code}",r.status_code)
         if not r.content:

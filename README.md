@@ -4,12 +4,12 @@ A Python 3.11+ bot for the **in-game DemocracyCraft TSE**, using TXX.3 and activ
 
 ## Strategy
 
-- Discover TXX.3 using its futures UUID, tick and contract size; discover all active bonds with a traded reference price. Set `bond_symbols` in config.json to restrict the bond list. An empty list means all active, priced bonds.
-- Quote one unit per side. Improve the best external price by one tick when possible without crossing. At a one-tick spread, join the best price and wait rather than intentionally taking liquidity. Preserve a unique best quote; improve a tied quote only when there is a free tick. Actual FIFO priority is determined by TSE.
+- Discover TXX.3 using its futures UUID, tick and contract size; discover the three selected active bonds (FRB27_06, FRB27_07, TSEGS_S1) with valid traded reference prices. An empty bond list from the earlier version now defaults to those three.
+- Quote one unit per side. Improve the best external price by one tick when possible without crossing. At a one-tick spread, ordinarily join the best price. The optional, bounded TXX.3 lock-shift module can deliberately execute one IOC after a failed credit-recovery test; see TENURE-UPGRADE.md. Preserve a unique best quote; improve a tied quote only when there is a free tick. Actual FIFO priority is determined by TSE.
 - No naked bond sell orders: by default seed one unit from the current ask with a capped IOC limit order and a 60-second cooldown; if no suitable ask exists, buy passively. Offer owned units for sale. Futures can quote both directions by default; cap **full contract notional**, not the 10% initial margin. No intentional borrowing.
-- At most one managed order per side per instrument. Atomic price modification uses `expected_remaining_qty` and a fresh idempotency key, retaining the remaining quantity. Price and size controls never intentionally cross the displayed book or another bot quote.
+- At most one managed order per side per instrument. Atomic price modification uses `expected_remaining_qty` and a fresh idempotency key, retaining the remaining quantity. Normal passive price controls do not intentionally cross the displayed book or another bot quote. Bond acquisition and enabled lock-shifts are bounded IOC exceptions.
 - Prioritize sides by historical 14-calendar-day bounty payout averages, with missing days treated as zero. This is historical, not a forecast. All affordable eligible sides are attempted. The payout history does not necessarily cover every day if the public API's 500-record limit truncates it.
-- Live book polling targets **1 second**, minimum 0.5 seconds. Books are fetched concurrently; order and inventory reconciliation, server latency, writes and backoff may make actual updates slower. Daily standings refresh every 30 seconds; historical payouts refresh every 5 minutes.
+- The new template targets **0.5 seconds**; existing production config is preserved by deployment. Books are fetched concurrently; order and inventory reconciliation, server latency, writes and backoff may make actual updates slower. Live credited standings refresh independently every 5 seconds by default; historical payouts refresh every 5 minutes.
 - **Daily maintenance:** cancel managed quotes beginning 12:59 AM Eastern, pause new exchange polling and order submissions from 1:00 to 2:00 AM Eastern, then verify cancellation, balances and positions before restoring the previous running mode. A manual /stop prevents scheduled auto-resume. Startup during maintenance defers authenticated checks until reopening. Uses America/New_York (EST/EDT); the time zone and schedule are configurable. In-flight requests may still time out if maintenance begins during a slow request.
 - The 10,000-dollar bankroll is a hard configured exposure ceiling, with a 2,500-dollar per-instrument default and 100-dollar available-cash reserve. Bounty proceeds are not used to raise the ceiling automatically. Positions and order prices count toward this estimate; mark movements or asynchronous fills can temporarily exceed the cap before the next cycle. Use an otherwise empty dedicated TSE account.
 - References refresh every minute: latest hourly futures candle close, bond last price. A +/-2.5% collar prevents chasing prices excessively far from those references. The bond tick defaults to 0.01 based on displayed book precision; confirm exchange validation before live use. Bond accrued interest is included in cash/exposure estimates.
@@ -65,12 +65,13 @@ Commands:
 | /emergency | Same immediate pause/cancel verification as /stop |
 | /status | Mode, cash, last update, errors |
 | /orders | Working orders |
+| /book | Cached market/own quotes, aggregate rival depth, official-credit observations |
 | /positions | Selected instrument inventory |
 | /risk | Worst one-sided full notional exposure |
 | /profit | NAV change since first snapshot (includes transfers, not isolated realized P&L) |
 | /bounties | Local observed best-price minutes, not official FIFO tenure |
 | /standings | Selected-market credited tenure and estimated bounty standings |
-| /payouts | Recent official personal payouts (live only) |
+| /payouts | Recent official personal payouts, grouped by ET date and totaled (live only) |
 | /opportunities | Rank historical side payouts |
 | /config | Read active startup settings; edit config.json then restart |
 | /liquidate | Cancel quotes and work passive inventory-reducing limits; not guaranteed to fill |

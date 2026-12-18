@@ -2,19 +2,24 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import deque
 from collections import defaultdict
 from dataclasses import asdict
 from datetime import date, timedelta, datetime
 from zoneinfo import ZoneInfo
 from statistics import median
 from uuid import uuid4
-from .model import D, ZERO, dec, Order, Book, target, cash_cost, exposure, ceil_tick, floor_tick
+from .model import D, ZERO, dec, integer, rows, Order, Book, target, cash_cost, exposure, ceil_tick, floor_tick
 from .store import day
 from .api import APIError
 from .live_logs import fill_line, live_log_loop
 from .terminal_mirror import clean
+from .tenure import TenureMonitor, top_depth, credits
 
 LOG = logging.getLogger(__name__)
+
+class ReconciliationPending(RuntimeError):
+    pass
 
 def rank_winners(winners, symbols, days=14):
     """Historical daily payout per side, missing days are zero (no payout)."""
@@ -30,9 +35,16 @@ def rank_winners(winners, symbols, days=14):
               for s in symbols for side in ("buy","sell") }
 
 class Engine:
-    def __init__(self, api, store, cfg, live=False, log_api=None):
+    def __init__(self, api, store, cfg, live=False, log_api=None, tenure_api=None):
         self.api, self.store, self.cfg, self.live = api,store,cfg,live
         self.log_api=log_api or api
+        self.tenure_api=tenure_api or self.log_api
+        self.tenure=TenureMonitor()
+        self.credit_sample_at=-1e9
+        self._lock_intent={}
+        self.cycle_times=deque(maxlen=120)
+        self.snapshot_times=deque(maxlen=120)
+        self.snapshot_at=0
         self._seed_notices={}
         self.mode="paused"
         self.lock=asyncio.Lock()
@@ -90,6 +102,8 @@ class Engine:
                         self.resume_mode=self.mode
                     self.mode="paused"
                     self._observed={}
+                    self.tenure.reset()
+                    self._lock_intent.clear()
                     if stage=="preclose" or not self.live:
                         self.maintenance_notice=await self.cancel_all()
                     else:
@@ -144,14 +158,42 @@ class Engine:
             self.bounty_at=now
         if now-self.standings_at >= self.cfg["standings_seconds"] and self.instruments:
             try:
-                if self.live:
-                    self.projections=await self.log_api.today()
-                else:
+                if not self.live:
                     self.projections=dict(zip(self.instruments,await asyncio.gather(
                         *(self.log_api.leaderboard(s,day()) for s in self.instruments))))
             except Exception as e:
                 LOG.warning("Daily standings unavailable: %s",str(e))
             self.standings_at=now
+
+    async def refresh_tenure(self):
+        """Separate reporting connection. Failure disables aggressive recovery, not quoting."""
+        if not self.live or self.maintenance_stage() or self.maintenance_active or not self.instruments:
+            return
+        started=time.monotonic()
+        try:
+            data=await self.tenure_api.today()
+        except Exception as e:
+            # Don't reuse an old sample as proof of stalled credit.
+            self.credit_sample_at=-1e9
+            LOG.warning("Daily standings unavailable: %s",type(e).__name__)
+            return
+        self.projections=data
+        self.credit_sample_at=started
+        self.standings_at=time.monotonic()
+
+    def _credit_events(self):
+        if not self.live or self.mode!="quoting":
+            self.tenure.reset()
+            return
+        events=self.tenure.update(self.orders,self.books,day(),self.projections,
+                                  self.credit_sample_at,time.monotonic(),
+                                  self.cfg.get("tenure_stall_seconds",20),self.cfg.get("tenure_max_age_seconds",15))
+        for (sym,side),outcome,delta in events:
+            label="BID" if side=="buy" else "ASK"
+            if outcome=="recovered":
+                LOG.info("Tenure recovered %s %s +%s",sym,label,delta)
+            else:
+                LOG.info("Tenure stalled after repost %s %s",sym,label)
 
     def _paper_read(self):
         p=self.store.get("paper", None)
@@ -217,12 +259,12 @@ class Engine:
                     if record.get("status") in ("filled","cancelled","canceled","rejected","expired"):
                         self._recent_ack.pop(oid)
                         self.store.seen(oid)
-                        if record["status"]=="rejected" and not self.store.is_seed_order(oid):
+                        if record["status"]=="rejected" and not self.store.is_seed_order(oid) and not self.store.is_lock_order(oid):
                             raise RuntimeError(f"Exchange rejected bot order {oid}")
                     else:
                         if time.time()-ts>30:
                             raise RuntimeError(f"Order {oid} not reconciled after 30 seconds")
-                        raise RuntimeError(f"Awaiting order reconciliation: {oid}")
+                        raise ReconciliationPending(f"Awaiting order reconciliation: {oid}")
             for r in raw:
                 oid=str(r["order_id"])
                 if oid not in managed:
@@ -308,13 +350,13 @@ class Engine:
             return False
         return True
 
-    async def _submit(self,ins,side,price,qty,old=None,seed=False):
+    async def _submit(self,ins,side,price,qty,old=None,seed=False,lock_baseline=None):
         if self.live:
-            action="seed" if seed else ("replace" if old else "create")
+            action="lock_shift" if lock_baseline is not None else ("seed" if seed else ("replace" if old else "create"))
             token=self.store.begin(action,ins.symbol,{"old_id":old.id if old else None,"side":side,"price":str(price),"qty":qty})
             # Persist the idempotency token before sending. Unknown outcomes halt instead of replaying.
             try:
-                if seed:
+                if seed or lock_baseline is not None:
                     response=await self.api.create(ins,side,price,qty,token,time_in_force="IOC")
                 else:
                     response=await (self.api.replace(old,price,token) if old else self.api.create(ins,side,price,qty,token))
@@ -322,6 +364,9 @@ class Engine:
                 # Documented stale-quantity PATCH conflict is safe; refresh rather than retry blindly.
                 if exc.status in (400,401,403,404,422) or (old and exc.status==409):
                     self.store.rejected(token)
+                    if lock_baseline is not None and exc.status in (400,422):
+                        LOG.warning("Lock shift rejected %s (HTTP %s)",ins.symbol,exc.status)
+                        return False
                     if seed and exc.status in (400,422):
                         LOG.warning("%s inventory seed rejected (HTTP %s); passive bid will continue.",ins.symbol,exc.status)
                         return False
@@ -333,7 +378,7 @@ class Engine:
             if not oid or old and str(oid)==old.id:
                 raise RuntimeError("Unexpected mutation acknowledgment; manual reconciliation required")
             oid=str(oid)
-            self.store.accepted(token,oid,ins.symbol,side,seed=seed)
+            self.store.accepted(token,oid,ins.symbol,side,seed=seed,lock_baseline=lock_baseline)
             self._recent_ack[oid]=time.time()
             status="pending"
         else:
@@ -347,7 +392,7 @@ class Engine:
         self.cash-=max(extra,ZERO) # don't assume released cash available until snapshot
         self.orders=[o for o in self.orders if not old or o.id!=old.id]
         self.orders.append(Order(oid,ins.ident,ins.symbol,side,price,qty,status))
-        LOG.info("%s %s %s %s @ %s x%d", "LIVE" if self.live else "PAPER", "seed IOC" if seed else ("replace" if old else "create"), ins.symbol,side,price,qty)
+        LOG.info("%s %s %s %s @ %s x%d", "LIVE" if self.live else "PAPER", "lock IOC" if lock_baseline is not None else ("seed IOC" if seed else ("replace" if old else "create")), ins.symbol,side,price,qty)
         return True
 
     async def _cancel(self,o):
@@ -440,18 +485,167 @@ class Engine:
         LOG.info("PAPER seed %s buy 1 @ %s",s,b.ask)
         return True
 
+    def _lock_params_ok(self,ins,side,price,position):
+        if ins.kind!="futures" or ins.symbol!=self.cfg["futures_symbol"]:
+            return False
+        lower=ceil_tick(ins.ref*(1-dec(self.cfg["price_collar"])),ins.tick)
+        upper=floor_tick(ins.ref*(1+dec(self.cfg["price_collar"])),ins.tick)
+        if not lower<=price<=upper or price<=ZERO: return False
+        next_pos=position+(1 if side=="buy" else -1)
+        cap=self.cfg.get("lock_shift_max_position",5)
+        return (abs(next_pos)<=cap or abs(next_pos)<abs(position))
+
+    def _credit_fresh(self,key):
+        return (0<=time.monotonic()-self.credit_sample_at<=self.cfg.get("tenure_max_age_seconds",15)
+                and key in credits(self.projections,day()))
+
+    async def _prepare_lock(self,ins,old):
+        """A deliberate one-unit IOC, only after a verified failed repost.
+        Cancel both of our futures quotes first so there is no self-cross and
+        the subsequent signed-position check has an unambiguous baseline.
+        """
+        if not self.live or not self.cfg.get("lock_shift_enabled",False) or self.mode!="quoting" or self.maintenance_stage():
+            return False
+        key=(ins.symbol,old.side)
+        if self.tenure.failed.get(key)!=old.id or not self.tenure.stalled(key,old) or not self._credit_fresh(key):
+            return False
+        count,last=self.store.action_count("lock_shift",ins.symbol,"both")
+        if count>=self.cfg.get("lock_shift_daily_limit",21) or time.time()-last<self.cfg.get("lock_shift_cooldown_seconds",60):
+            return False
+        b=self.books[ins.symbol]
+        top,depth=top_depth(b,old.side)
+        if b.bid is None or b.ask is None or b.ask-b.bid!=ins.tick or old.price!=top or old.qty!=1 or depth-old.qty!=1:
+            return False
+        take="sell" if old.side=="buy" else "buy"
+        pos=self.positions.get(ins.symbol,0)
+        if not self._lock_params_ok(ins,take,top,pos):
+            return False
+        existing=[o for o in self.orders if o.symbol==ins.symbol]
+        if any(o.status not in ("open","partial") or o.id in self._cancel_pending for o in existing):
+            return False
+        # Avoid cancelling both sides if the prospective order violates the
+        # exposure/cash constraints; _affordable is checked again after cancel.
+        remaining=[o for o in self.orders if o.symbol!=ins.symbol]
+        saved=self.orders
+        try:
+            self.orders=remaining
+            if not self._affordable(ins,take,top,1): return False
+        finally:
+            self.orders=saved
+        self._lock_intent[ins.symbol]={"deadline":time.monotonic()+15,"day":day(),"side":take,
+            "target_side":old.side,"price":top,"baseline":pos,
+            "credit":credits(self.projections,day())[key],"ids":tuple(o.id for o in existing)}
+        LOG.info("Lock shift preparing %s %s @ %s",ins.symbol,take,top)
+        for o in existing:
+            if self.mode!="quoting" or self.maintenance_stage(): break
+            await self._cancel(o)
+        return True
+
+    async def _advance_lock(self,ins):
+        s=ins.symbol
+        pending=self.store.lock_ioc(s) if self.live else None
+        if pending:
+            oid,baseline,attempted=pending
+            if any(o.id==oid for o in self.orders):
+                if time.time()-attempted>5:
+                    await self._cancel(next(o for o in self.orders if o.id==oid))
+                if time.time()-attempted>30: raise RuntimeError("Lock-shift IOC still not terminal")
+                return True
+            detail=await self.api.order(oid)
+            if str(detail.get("status","")).lower() not in ("filled","cancelled","canceled","rejected","expired"):
+                if time.time()-attempted>30: raise RuntimeError("Lock-shift IOC terminal status unknown")
+                return True
+            filled=integer(detail["filled_qty"])
+            side=str(detail.get("side",self.store.managed().get(oid,("",None))[1])).lower()
+            if side not in ("buy","sell") or not 0<=filled<=1:
+                raise RuntimeError("Unexpected lock-shift execution detail")
+            expected=baseline+(filled if side=="buy" else -filled)
+            if self.positions.get(s)!=expected:
+                if time.time()-attempted>30: raise RuntimeError("Lock-shift fill and exchange position disagree")
+                return True
+            self.store.finish_lock(s)
+            LOG.info("Lock shift result %s %s filled %s · position %s",s,side,filled,expected)
+            return True # resume normal quotes only from the next fresh snapshot
+        intent=self._lock_intent.get(s)
+        if not intent: return False
+        def abort(reason):
+            self._lock_intent.pop(s,None)
+            LOG.info("Lock shift aborted %s: %s",s,reason)
+            return True
+        if self.mode!="quoting" or self.maintenance_stage() or intent["day"]!=day() or time.monotonic()>intent["deadline"]:
+            return abort("expired or paused")
+        existing=[o for o in self.orders if o.symbol==s]
+        if existing:
+            for o in existing:
+                if o.status in ("open","partial"): await self._cancel(o)
+            return True
+        # Confirm all prior quotes actually terminated without a race fill.
+        results=await asyncio.gather(*(self.api.order(oid) for oid in intent["ids"]))
+        if any(str(r.get("status","")).lower() not in ("cancelled","canceled","expired") for r in results):
+            return abort("quote cancellation not clean")
+        key=(s,intent["target_side"])
+        if not self._credit_fresh(key):
+            return abort("credit data stale")
+        if credits(self.projections,day())[key]>intent["credit"]:
+            return abort("credit increased")
+        # Public book and account were re-read after the cancel; recheck the
+        # competitor level and price now, never sweep a larger wall.
+        b,positions,portfolio,raw=await asyncio.gather(
+            self.api.book(ins),self.api.positions(self.instruments),self.api.portfolio(),self.api.orders_raw())
+        if any(str(r.get("order_id")) not in self.store.managed() or str(r.get("futures_id"))==ins.ident for r in raw):
+            return abort("order state changed")
+        self.positions=positions
+        self.cash=max(ZERO,dec(portfolio["available_balance"])-max(ZERO,dec(portfolio.get("margin_credit","0"))))
+        self.books[s]=b
+        top,depth=top_depth(b,intent["target_side"])
+        pos=self.positions.get(s,0)
+        side=intent["side"]
+        if (top!=intent["price"] or depth!=1 or pos!=intent["baseline"]
+                or not self._lock_params_ok(ins,side,top,pos)
+                or not self._affordable(ins,side,top,1)):
+            return abort("book, position, price or risk changed")
+        if self.mode!="quoting" or self.maintenance_stage() or not self._credit_fresh(key) or time.monotonic()>intent["deadline"]:
+            return abort("paused, expired or stale")
+        if credits(self.projections,day())[key]>intent["credit"]:
+            return abort("credit increased")
+        if not self.store.claim_action("lock_shift",s,"both",self.cfg.get("lock_shift_daily_limit",21),
+                                       self.cfg.get("lock_shift_cooldown_seconds",60)):
+            return abort("daily cap or cooldown")
+        self._lock_intent.pop(s,None)
+        count,_=self.store.action_count("lock_shift",s,"both")
+        LOG.info("Lock shift attempt %s %s @ %s (%s/%s today)",s,side,top,count,self.cfg.get("lock_shift_daily_limit",21))
+        await self._submit(ins,side,top,1,lock_baseline=pos)
+        return True
+
+    async def _maybe_repost(self,ins,old):
+        if not self.live or not self.cfg.get("tenure_repost_enabled",True) or self.mode!="quoting":
+            return False
+        key=(ins.symbol,old.side)
+        if not self.tenure.stalled(key,old) or not self._credit_fresh(key):
+            return False
+        if await self._prepare_lock(ins,old):
+            return True
+        if not self.store.claim_action("repost",ins.symbol,old.side,
+                        self.cfg.get("repost_daily_limit",240),self.cfg.get("repost_cooldown_seconds",30)):
+            return False
+        self.tenure.begin_repost(key,old,time.monotonic())
+        LOG.info("Tenure repost %s %s @ %s",ins.symbol,old.side,old.price)
+        await self._cancel(old)
+        return True
+
     async def _quotes(self):
         if self.live and self.store.uncertain():
             raise RuntimeError("Unresolved create/replace journal; run reconcile after checking exchange")
         blocked=set()
         for ins in self.instruments.values():
             if self.mode not in ("quoting","liquidating") or self.maintenance_stage(): break
-            if await self._seed_bond(ins):
+            if await self._advance_lock(ins) or await self._seed_bond(ins):
                 blocked.add(ins.symbol)
         pairs=[(s,side) for s in self.instruments for side in ("buy","sell") if s not in blocked]
         pairs.sort(key=lambda k:(self.scores.get(k,ZERO),k[0]=="TXX.3"),reverse=True)
         for s,side in pairs:
             if self.mode not in ("quoting","liquidating") or self.maintenance_stage(): break
+            if s in self._lock_intent or self.store.lock_ioc(s): continue
             ins=self.instruments[s]
             existing=[o for o in self.orders if o.symbol==s and o.side==side]
             if len(existing)>1:
@@ -480,6 +674,8 @@ class Engine:
                 if old: await self._cancel(old)
                 continue
             if old and price==old.price:
+                if await self._maybe_repost(ins,old) and s in self._lock_intent:
+                    blocked.add(s)
                 continue
             await self._submit(ins,side,price,qty,old)
         if self.mode=="liquidating" and not any(self.positions.values()) and not self.orders:
@@ -487,11 +683,16 @@ class Engine:
 
     async def cycle(self):
         async with self.lock:
+            started=time.monotonic()
             await self._snapshot()
+            self.snapshot_at=time.monotonic()
+            self.snapshot_times.append(self.snapshot_at-started)
             self._record_tenure()
+            self._credit_events()
             if self.mode in ("quoting","liquidating"):
                 await self._quotes()
             self.last_cycle=time.time()
+            self.cycle_times.append(time.monotonic()-started)
             self.failures=0
             self.last_error=""
 
@@ -544,6 +745,8 @@ class Engine:
         self.resume_mode="paused"
         async with self.lock:
             self._observed={}
+            self.tenure.reset()
+            self._lock_intent.clear()
             if self.live and self.maintenance_stage()=="closed":
                 if was_active: self._event("⏸️ Stopped · market offline.")
                 return "Paused; market offline. Managed cancellation will be verified at reopening."
@@ -579,7 +782,13 @@ class Engine:
             while not self.shutdown:
                 await self.refresh_bounties()
                 await asyncio.sleep(15)
+        async def tenure_reporting():
+            while not self.shutdown:
+                started=time.monotonic()
+                await self.refresh_tenure()
+                await asyncio.sleep(max(0.25,self.cfg.get("tenure_poll_seconds",5)-(time.monotonic()-started)))
         report=asyncio.create_task(reporting())
+        credit_task=asyncio.create_task(tenure_reporting()) if self.live else None
         notifications=asyncio.create_task(live_log_loop(self)) if self.live else None
         try:
             while not self.shutdown:
@@ -589,10 +798,20 @@ class Engine:
                         await asyncio.sleep(1)
                         continue
                     await self.cycle()
+                except ReconciliationPending as e:
+                    if self.last_error!=str(e):
+                        LOG.info("Awaiting exchange reconciliation: %s",e)
+                    self.last_error=str(e)
+                    self.tenure.reset()
+                    self._observed={}
+                    # No new write while an acceptance is unreconciled. This is
+                    # normal worker lag until the 30s timeout in _snapshot.
                 except Exception as e:
                     self.failures+=1
                     self.last_error=str(e)
                     self._observed={}
+                    self.tenure.reset()
+                    self._lock_intent.clear()
                     LOG.warning("Cycle failed (%d): %s",self.failures,e)
                     if self.failures>=self.cfg["max_failures"] or (self.live and self.store.uncertain()):
                         if self.mode!="paused":
@@ -602,18 +821,87 @@ class Engine:
                 if self.failures: delay=max(delay,min(30,2**min(self.failures,5)))
                 await asyncio.sleep(delay)
         finally:
-            report.cancel()
-            if notifications: notifications.cancel()
-            await asyncio.gather(report,*([notifications] if notifications else []),return_exceptions=True)
+            tasks=[t for t in (report,credit_task,notifications) if t]
+            for t in tasks: t.cancel()
+            await asyncio.gather(*tasks,return_exceptions=True)
 
     def status(self):
         return (f"{'LIVE' if self.live else 'PAPER'} | {self.mode}\n"
                 f"Cash available (estimated): ${self.cash:,.2f}\n"
                 f"Instrument count: {len(self.instruments)} | working orders: {len(self.orders)}\n"
                 f"Configured poll target: {self.cfg['poll_seconds']}s\n"
+                f"Median snapshot / cycle: {self._latency_summary()}\n"
+                f"Trading API median / p95: {self._api_latency_summary()}\n"
+                f"Lock shifts: {self.store.action_count('lock_shift',self.cfg['futures_symbol'],'both')[0]}/{self.cfg.get('lock_shift_daily_limit',21)} today ET ({'enabled' if self.cfg.get('lock_shift_enabled',False) else 'disabled'})\n"
                 f"Maintenance: {('paused; resume '+self.resume_mode+'; '+self.maintenance_notice) if self.maintenance_active else 'inactive'}\n"
-                f"Last successful cycle: {time.strftime('%H:%M:%S',time.localtime(self.last_cycle)) if self.last_cycle else 'none'}\n"
+                f"Last successful cycle: {datetime.fromtimestamp(self.last_cycle,ZoneInfo('America/New_York')).strftime('%H:%M:%S ET') if self.last_cycle else 'none'}\n"
                 f"Error: {self.last_error or 'none'}")
+    def _latency_summary(self):
+        def ms(xs):
+            return f"{median(xs)*1000:.0f}ms" if xs else "—"
+        return f"{ms(self.snapshot_times)} / {ms(self.cycle_times)}"
+
+    def _api_latency_summary(self):
+        xs=sorted(getattr(self.api,"latencies",[]))
+        if not xs: return "—"
+        return f"{median(xs)*1000:.0f}ms / {xs[max(0,(95*len(xs)+99)//100-1)]*1000:.0f}ms"
+
+    def book_report(self):
+        if not self.books:
+            return "No order book snapshot."
+        age=max(0,time.monotonic()-self.snapshot_at) if self.snapshot_at else None
+        lines=["**Market book**"+(f" · snapshot {age:.1f}s ago" if age is not None else ""),
+               "Market price × total qty / our price × qty · estimated competing qty"]
+        for sym,book in self.books.items():
+            lines.append(f"**{sym}**")
+            for side,label in (("buy","BID"),("sell","ASK")):
+                best,total=top_depth(book,side)
+                own=[o for o in self.orders if o.symbol==sym and o.side==side and o.status in ("open","partial")]
+                ours=", ".join(f"R${o.price:.2f} ×{o.qty}" for o in own) or "—"
+                own_top=sum(o.qty for o in own if o.price==best)
+                rival=max(0,total-own_top)
+                market=f"R${best:.2f} ×{total}" if best is not None else "—"
+                credit=self.tenure.states.get((sym,side),"credit not observed")
+                if not self.live: credit="paper; no credited tenure"
+                elif not self._credit_fresh((sym,side)): credit="credit unknown/stale"
+                icon="🟢" if own_top and total==own_top else "🟡" if own_top else "🔴"
+                lines.append(f"{icon} {label} {market} / {ours} · rival ~{rival} · {credit}")
+        lines.append("Depth is aggregate; exact queue position isn't reported.")
+        return "\n".join(lines)
+
+    def payout_report(self):
+        if self.payout_rows is None: return "No authenticated payout data yet."
+        try: payouts=rows(self.payout_rows,"payouts","items")
+        except ValueError: return "Exchange payout response unavailable."
+        selected={self.cfg["futures_symbol"],*self.cfg.get("bond_symbols",[])}
+        if not self.cfg.get("bond_symbols"): selected.update(self.instruments)
+        grouped=defaultdict(list)
+        seen=set()
+        invalid=0
+        for r in payouts:
+            try:
+                if r["symbol"] not in selected or r["side"] not in ("bid","ask"): continue
+                pid=r.get("payout_id")
+                if pid and pid in seen: continue
+                if pid: seen.add(pid)
+                amount=dec(r["payout_amount"])
+                seconds=int(dec(r["tenure_seconds"]))
+                if seconds<0 or amount<0: raise ValueError("invalid payout")
+                grouped[r["et_date"]].append((r["symbol"],r["side"],amount,seconds))
+            except (KeyError,TypeError,ValueError,ArithmeticError):
+                invalid+=1
+        if not grouped: return "No payouts for selected instruments in the latest exchange records."
+        total=sum((r[2] for records in grouped.values() for r in records),ZERO)
+        lines=[f"**Official payouts · R${total:,.2f}** (latest {sum(map(len,grouped.values()))} selected records)"]
+        for d,records in sorted(grouped.items(),reverse=True):
+            subtotal=sum((r[2] for r in records),ZERO)
+            lines.append(f"**{d} ET · R${subtotal:,.2f}**")
+            for sym,side,amount,seconds in records:
+                h,m=divmod(seconds//60,60)
+                lines.append(f"🏆 {sym} {side} · R${amount:,.2f} · {h}h {m:02d}m")
+        if invalid: lines.append(f"⚠️ Skipped {invalid} invalid records.")
+        return "\n".join(lines)
+
     def order_report(self):
         return "\n".join(f"{o.symbol} {o.side.upper()} {o.qty} @ {o.price} ({o.status})" for o in self.orders) or "No orders."
     def position_report(self):

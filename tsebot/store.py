@@ -23,6 +23,11 @@ class Store:
         CREATE TABLE IF NOT EXISTS log_outbox (id TEXT PRIMARY KEY, message TEXT NOT NULL, sent INTEGER DEFAULT 0, created REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS log_watches (id TEXT PRIMARY KEY, symbol TEXT NOT NULL, side TEXT NOT NULL, filled INTEGER DEFAULT 0, total TEXT DEFAULT '0', done INTEGER DEFAULT 0, created REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS log_positions (symbol TEXT PRIMARY KEY, quantity INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS strategy_actions (
+            day TEXT, action TEXT, symbol TEXT, side TEXT, attempts INTEGER, last_at REAL,
+            PRIMARY KEY(day,action,symbol,side));
+        CREATE TABLE IF NOT EXISTS lock_ioc (
+            symbol TEXT PRIMARY KEY, oid TEXT NOT NULL, baseline INTEGER NOT NULL, attempted REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS tenure (day TEXT, symbol TEXT, side TEXT, seconds REAL, PRIMARY KEY(day,symbol,side));
         """)
     def get(self, key, default=None):
@@ -38,7 +43,7 @@ class Store:
         with self.db:
             self.db.execute("INSERT INTO operations VALUES(?,?,?,?,?,?)",(token,action,symbol,json.dumps(detail),"pending",time.time()))
         return token
-    def accepted(self, token, oid=None, symbol=None, side=None, seed=False):
+    def accepted(self, token, oid=None, symbol=None, side=None, seed=False, lock_baseline=None):
         with self.db:
             if oid:
                 self.db.execute("INSERT OR REPLACE INTO managed VALUES(?,?,?)",(oid,symbol,side))
@@ -46,6 +51,8 @@ class Store:
                 self.db.execute("INSERT OR IGNORE INTO log_watches(id,symbol,side,created) VALUES(?,?,?,?)",(oid,symbol,side,time.time()))
             if seed and oid:
                 self.db.execute("INSERT OR REPLACE INTO bond_seed VALUES(?,?,?)",(symbol,time.time(),oid))
+            if lock_baseline is not None and oid:
+                self.db.execute("INSERT OR REPLACE INTO lock_ioc VALUES(?,?,?,?)",(symbol,oid,lock_baseline,time.time()))
             self.db.execute("UPDATE operations SET state='accepted' WHERE token=?",(token,))
     def rejected(self, token):
         with self.db:
@@ -139,3 +146,28 @@ class Store:
         with self.db:
             self.db.executemany("INSERT INTO log_outbox(id,message,created) VALUES(?,?,?)",
                                 [(str(uuid.uuid4()),message,now) for message in messages])
+
+    def action_count(self, action, symbol, side, et_day=None):
+        row=self.db.execute("SELECT attempts,last_at FROM strategy_actions WHERE day=? AND action=? AND symbol=? AND side=?",
+                            (et_day or day(),action,symbol,side)).fetchone()
+        return row or (0,0)
+
+    def claim_action(self, action, symbol, side, limit, cooldown, et_day=None, now=None):
+        # Reserve before submitting; ambiguous or failed attempts still count.
+        et_day=et_day or day()
+        now=time.time() if now is None else now
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO strategy_actions VALUES(?,?,?,?,0,0)",(et_day,action,symbol,side))
+            r=self.db.execute("UPDATE strategy_actions SET attempts=attempts+1,last_at=? WHERE day=? AND action=? AND symbol=? AND side=? AND attempts<? AND last_at<=?",
+                              (now,et_day,action,symbol,side,limit,now-cooldown))
+            return r.rowcount==1
+
+    def lock_ioc(self,symbol):
+        return self.db.execute("SELECT oid,baseline,attempted FROM lock_ioc WHERE symbol=?",(symbol,)).fetchone()
+
+    def finish_lock(self,symbol):
+        with self.db:
+            self.db.execute("DELETE FROM lock_ioc WHERE symbol=?",(symbol,))
+
+    def is_lock_order(self,oid):
+        return bool(self.db.execute("SELECT 1 FROM lock_ioc WHERE oid=?",(oid,)).fetchone())

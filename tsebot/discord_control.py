@@ -34,8 +34,14 @@ def make_client(engine):
                 if asyncio.iscoroutine(value): value=await value
                 text=str(value)
                 # Discord messages have a 2,000 character limit.
-                for n in range(0,min(len(text),10000),1900):
-                    await i.followup.send(text[n:n+1900],ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
+                remaining=text[:10000]
+                while remaining:
+                    cut=min(1900,len(remaining))
+                    if cut<len(remaining):
+                        end=remaining.rfind("\n",0,cut)
+                        if end>0: cut=end
+                    await i.followup.send(remaining[:cut],ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
+                    remaining=remaining[cut:].lstrip("\n")
                 if len(text)>10000: await i.followup.send("Output truncated; inspect logs or exchange dashboard.",ephemeral=True)
             except Exception as e:
                 await i.followup.send(f"Failed: {str(e)[:1500]}",ephemeral=True)
@@ -49,11 +55,11 @@ def make_client(engine):
     register("risk","Show worst-side unleveraged notional exposure.",engine.risk_report)
     register("positions","Show current selected-instrument positions.",engine.position_report)
     register("orders","Show managed working orders.",engine.order_report)
+    register("book","Compare our quotes, market depth and credited tenure.",engine.book_report)
     register("profit","Show NAV change since the first bot snapshot.",engine.profit_report)
     register("bounties","Show observed best-price time (not credited FIFO tenure).",engine.bounty_report)
     register("standings","Show credited bounty standings for the selected markets only.", engine.standings_report)
-    register("payouts","Show latest official personal payouts in live mode.",
-             lambda:json.dumps(engine.payout_rows,indent=2,default=str) if engine.payout_rows is not None else "No authenticated payout data yet.")
+    register("payouts","Show latest official personal payouts in live mode.",engine.payout_report)
     register("opportunities","Rank sides by historical daily bounty payout.",engine.opportunity_report)
     register("config","Show startup configuration; edit config.json and restart to change.",
              lambda:json.dumps(engine.cfg,indent=2))
