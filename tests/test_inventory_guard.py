@@ -124,6 +124,47 @@ class InventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.e._futures_fill_wait)
         self.assertEqual({o.side for o in self.futures()},{"buy","sell"})
 
+    async def test_watchdog_recovers_stale_arithmetic_at_inventory_cap(self):
+        await self.start(4)
+        await self.e._snapshot()
+        bid=next(o for o in self.futures() if o.side=="buy")
+        ask=next(o for o in self.futures() if o.side=="sell")
+        # Position updated while the order stream still showed the bid.
+        self.api.pos[I.symbol]=5
+        await self.e._snapshot()
+        self.api.fill(bid.id,reflect=False)
+        await self.api.cancel(ask.id)
+        await self.e.cycle()
+        self.assertEqual(self.e._futures_expected,6)
+        self.assertFalse(self.futures())
+        clock=time.monotonic()
+        with patch("tsebot.engine.time.monotonic") as now:
+            for seconds in range(0,32,2):
+                now.return_value=clock+seconds
+                await self.e._reconcile_futures_fills([],self.api.pos)
+                if seconds<30:
+                    self.assertEqual(self.e._futures_expected,6)
+            self.assertIsNone(self.e._futures_expected)
+        await self.e.cycle()
+        self.assertEqual([o.side for o in self.futures()],["sell"])
+
+    async def test_watchdog_never_releases_unknown_orders(self):
+        await self.start(4)
+        await self.e._snapshot()
+        bid=next(o for o in self.futures() if o.side=="buy")
+        self.api.fill(bid.id,reflect=True)
+        self.api.hide.add(bid.id)
+        await self.e.cycle()
+        await self.e.cycle()
+        clock=time.monotonic()
+        with patch("tsebot.engine.time.monotonic") as now:
+            for seconds in range(0,62,2):
+                now.return_value=clock+seconds
+                await self.e._reconcile_futures_fills([],self.api.pos)
+        self.assertIn(bid.id,self.e._futures_unconfirmed)
+        self.assertIsNone(self.e._futures_reconcile_probe)
+        self.assertIsNone(self.e._recovery_side(I))
+
     async def test_negative_pending_fill_reserves_short_slot(self):
         await self.start(-4)
         await self.e._snapshot()
