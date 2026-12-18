@@ -152,6 +152,8 @@ class PriceGuard:
         ext=self.external_mid(book,own)
         evidence="two-sided"
         agreement=dec(self.option("adaptive_reference_agreement"))
+        if ins.kind=="futures" and ins.symbol=="TXX.3":
+            agreement=max(agreement,D("0.015"))  # two-sided only; one-sided cap below remains 1%
         wait=self.option("adaptive_confirm_seconds")
         if ext is None:
             # Narrow escape from a one-sided futures deadlock: require an actually
