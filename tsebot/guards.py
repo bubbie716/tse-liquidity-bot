@@ -4,6 +4,14 @@ import time
 from .model import D, dec, ceil_tick, floor_tick
 from .store import day
 
+BOND_BUFFER_DEFAULTS={
+    "bond_seed_target": 3,
+    "bond_seed_guard_enabled": True,
+    "bond_seed_min_exit_ticks": 1,
+    "bond_seed_churn_window_seconds": 180,
+    "bond_seed_churn_cooldown_seconds": 300,
+}
+
 RECOVERY_DEFAULTS={
     "inventory_recovery_enabled": True,
     "inventory_recovery_cooldown_seconds": 30,

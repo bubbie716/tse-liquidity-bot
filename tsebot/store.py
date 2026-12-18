@@ -43,7 +43,7 @@ class Store:
         with self.db:
             self.db.execute("INSERT INTO operations VALUES(?,?,?,?,?,?)",(token,action,symbol,json.dumps(detail),"pending",time.time()))
         return token
-    def accepted(self, token, oid=None, symbol=None, side=None, seed=False, lock_baseline=None):
+    def accepted(self, token, oid=None, symbol=None, side=None, seed=False, lock_baseline=None, seed_intent=None):
         with self.db:
             if oid:
                 self.db.execute("INSERT OR REPLACE INTO managed VALUES(?,?,?)",(oid,symbol,side))
@@ -51,6 +51,8 @@ class Store:
                 self.db.execute("INSERT OR IGNORE INTO log_watches(id,symbol,side,created) VALUES(?,?,?,?)",(oid,symbol,side,time.time()))
             if seed and oid:
                 self.db.execute("INSERT OR REPLACE INTO bond_seed VALUES(?,?,?)",(symbol,time.time(),oid))
+                if seed_intent is not None:
+                    self.db.execute("INSERT OR REPLACE INTO kv VALUES (?,?)",(f"bond_seed_intent:{symbol}",json.dumps({**seed_intent,"oid":oid})))
             if lock_baseline is not None and oid:
                 self.db.execute("INSERT OR REPLACE INTO lock_ioc VALUES(?,?,?,?)",(symbol,oid,lock_baseline,time.time()))
             self.db.execute("UPDATE operations SET state='accepted' WHERE token=?",(token,))
@@ -131,9 +133,12 @@ class Store:
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO bond_seed VALUES(?,?,NULL)",(symbol,time.time()))
 
-    def finish_seed(self, symbol):
+    def finish_seed(self, symbol, guard_state=None):
         with self.db:
             self.db.execute("UPDATE bond_seed SET oid=NULL WHERE symbol=?",(symbol,))
+            self.db.execute("DELETE FROM kv WHERE k=?",(f"bond_seed_intent:{symbol}",))
+            if guard_state is not None:
+                self.db.execute("INSERT OR REPLACE INTO kv VALUES (?,?)",(f"bond_seed_guard:{symbol}",json.dumps(guard_state)))
 
     def is_seed_order(self, oid):
         return bool(self.db.execute("SELECT 1 FROM bond_seed WHERE oid=?",(oid,)).fetchone())

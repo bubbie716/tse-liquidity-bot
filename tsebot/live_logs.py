@@ -57,6 +57,13 @@ async def poll_fills(engine):
                     raise ValueError("confirmed fill missing average execution price")
                 total=str(dec(avg)*filled)
             engine.store.log_fill(oid,filled,total,terminal,fill_line)
+            if side=="sell" and filled>old_filled and record.get("updated_ts"):
+                try:
+                    stamp=datetime.fromisoformat(str(record["updated_ts"]).replace("Z","+00:00"))
+                    if stamp.tzinfo is not None:
+                        engine.observe_bond_sell_fill(symbol,stamp.timestamp())
+                except (ValueError,TypeError,AttributeError):
+                    pass # net positions provide an independent detector
         except (ValueError,KeyError,TypeError,ArithmeticError) as exc:
             # Keep watch pending, rather than losing or fabricating the fill.
             LOG.warning("Fill log delayed for %s: %s",w[0],exc)

@@ -48,6 +48,7 @@ class Engine:
         self._lock_notices={}
         self._inventory_notices={}
         self._recovery_notices={}
+        self._recovery_latch=self.store.get("futures_recovery_latch")
         self._credit_public={}
         self._credit_public_at=-1e9
         self._futures_fill_wait={}
@@ -484,6 +485,8 @@ class Engine:
 
     def _affordable(self, ins, side, price, qty, old=None):
         if not self._inventory_ok(ins,side,qty,old): return False
+        if ins.kind=="bond" and side=="sell" and price<self._bond_exit_floor(ins):
+            return False
         remaining=[o for o in self.orders if not old or o.id!=old.id]
         candidate=Order("new",ins.ident,ins.symbol,side,price,qty)
         # Do not quote a price crossing another owned order, regardless of book lag.
@@ -514,13 +517,40 @@ class Engine:
             return False
         return True
 
+    def _recovery_target(self):
+        return self.cfg.get("inventory_recovery_target",min(2,self.cfg.get("futures_position_limit",5)-1))
+
+    def _update_recovery_latch(self,ins):
+        if ins.kind!="futures" or ins.symbol!=self.cfg["futures_symbol"]:
+            return
+        if not self.cfg.get("inventory_recovery_enabled",True):
+            new=None
+        elif (self.mode!="quoting" or ins.symbol not in self.positions or
+                self._futures_unconfirmed or self._futures_fill_wait or self._futures_expected is not None):
+            return # retain the latch across pauses/restarts and ambiguous reads
+        else:
+            p=self.positions[ins.symbol]
+            side="sell" if p>0 else "buy" if p<0 else None
+            if abs(p)>=self.cfg.get("futures_position_limit",5):
+                new=side
+            elif self._recovery_latch==side and abs(p)>self._recovery_target():
+                new=side
+            else:
+                new=None
+        if new!=self._recovery_latch:
+            self.store.set("futures_recovery_latch",new)
+            self._recovery_latch=new
+            if new:
+                LOG.info("Inventory recovery %s: cap reached; reducing toward %s%d",ins.symbol,"+" if new=="sell" else "-",self._recovery_target())
+
     def _recovery_required(self,ins):
         if (not self.cfg.get("inventory_recovery_enabled",True) or ins.kind!="futures"
                 or ins.symbol!=self.cfg["futures_symbol"] or self.mode!="quoting"):
             return False
         cap=self.cfg.get("futures_position_limit",5)
         p=self.positions.get(ins.symbol,0)
-        return abs(p)>cap or (self._futures_expected is not None and abs(self._futures_expected)>cap)
+        return (self._recovery_latch is not None or abs(p)>=cap or
+                (self._futures_expected is not None and abs(self._futures_expected)>=cap))
 
     def _recovery_side(self,ins):
         if not self._recovery_required(ins) or ins.symbol not in self.positions:
@@ -528,9 +558,12 @@ class Engine:
         if self._futures_unconfirmed or self._futures_fill_wait or self._futures_expected is not None:
             return None # require exact position/terminal reconciliation on BOTH sides
         p=self.positions[ins.symbol]
-        if abs(p)<=self.cfg.get("futures_position_limit",5):
+        if abs(p)<=self._recovery_target():
             return None
-        return "sell" if p>0 else "buy"
+        side="sell" if p>0 else "buy"
+        if self._recovery_latch!=side and abs(p)<self.cfg.get("futures_position_limit",5):
+            return None
+        return side
 
     def _recovery_price_ok(self,ins,side,price):
         now=time.monotonic()
@@ -615,6 +648,21 @@ class Engine:
         if not self._inventory_ok(ins,side,qty,old):
             self._inventory_notice(ins,side,self._inventory_capacity(ins,side,old))
             return False
+        if ins.kind=="bond" and side=="sell" and price<self._bond_exit_floor(ins):
+            return False
+        if seed:
+            b=self.books.get(ins.symbol)
+            now=time.monotonic()
+            if (ins.kind!="bond" or side!="buy" or qty!=1 or old or self.mode!="quoting" or
+                    not self.cfg.get("auto_seed_bonds",True) or ins.symbol not in self.positions or
+                    self.positions[ins.symbol]>=self.cfg.get("bond_seed_target",3) or self.store.uncertain() or
+                    self.store.seed_state(ins.symbol)[1] or self._bond_seed_cooldown(ins.symbol)>0 or
+                    self._metadata_day!=day() or not 0<=now-self.metadata_at<=self.cfg["metadata_seconds"]+max(2,self.cfg["poll_seconds"]*2) or
+                    not self.snapshot_at or not 0<=now-self.snapshot_at<=max(2,self.cfg["poll_seconds"]*3+2) or
+                    b is None or b.ask is None or (b.bid is not None and b.bid>=b.ask) or b.ask>price or
+                    (self.positions[ins.symbol]>0 and b.ask<self._bond_exit_floor(ins)) or
+                    any(o.symbol==ins.symbol for o in self.orders) or not self._affordable(ins,side,price,qty)):
+                return False
         if recovery:
             # Independent exception gate: only one passive reducing contract,
             # with a synchronized excess position and no other active orders.
@@ -668,7 +716,8 @@ class Engine:
             if not oid or old and str(oid)==old.id:
                 raise RuntimeError("Unexpected mutation acknowledgment; manual reconciliation required")
             oid=str(oid)
-            self.store.accepted(token,oid,ins.symbol,side,seed=seed,lock_baseline=lock_baseline)
+            self.store.accepted(token,oid,ins.symbol,side,seed=seed,lock_baseline=lock_baseline,
+                                seed_intent={"base":self.positions.get(ins.symbol,0),"qty":qty,"limit":str(price)} if seed else None)
             self._recent_ack[oid]=time.time()
             status="pending"
         else:
@@ -714,6 +763,67 @@ class Engine:
             self._seed_notices[symbol]=reason
             LOG.info("%s seed: %s",symbol,reason)
 
+    def _bond_guard_state(self,symbol):
+        return self.store.get(f"bond_seed_guard:{symbol}",{})
+
+    def _bond_exit_floor(self,ins):
+        if (ins.kind!="bond" or not self.cfg.get("bond_seed_guard_enabled",True)
+                or self.mode=="liquidating"):
+            return ZERO
+        state=self._bond_guard_state(ins.symbol)
+        return dec(state.get("floor","0"))
+
+    def _bond_seed_cooldown(self,symbol):
+        if not self.cfg.get("bond_seed_guard_enabled",True): return 0
+        return max(0,self._bond_guard_state(symbol).get("until",0)-time.time())
+
+    def _seed_guard_after_fill(self,ins,price,position):
+        state=self._bond_guard_state(ins.symbol)
+        floor=ceil_tick(price,ins.tick)+ins.tick*self.cfg.get("bond_seed_min_exit_ticks",1)
+        if position>0: floor=max(floor,dec(state.get("floor","0")))
+        else: floor=ZERO
+        return {**state,"floor":str(floor),"last_seed":time.time(),"last_pos":position}
+
+    def _bond_churn(self,symbol,state,event_at):
+        if (not self.cfg.get("bond_seed_guard_enabled",True) or not
+                0<=event_at-state.get("last_seed",0)<=self.cfg.get("bond_seed_churn_window_seconds",180)):
+            return False
+        until=event_at+self.cfg.get("bond_seed_churn_cooldown_seconds",300)
+        if until<=state.get("until",0) or until<=time.time(): return False
+        was_active=state.get("until",0)>time.time()
+        state["until"]=until
+        if not was_active:
+            LOG.warning("Bond churn guard %s: recent seeded inventory sold; automatic acquisition paused for %ss",
+                        symbol,self.cfg.get("bond_seed_churn_cooldown_seconds",300))
+        return True
+
+    def observe_bond_sell_fill(self,symbol,event_at):
+        # Official managed sell fill can detect churn even when offsetting buys
+        # hide it in a net position snapshot. No counterparty attribution.
+        ins=self.instruments.get(symbol)
+        if not ins or ins.kind!="bond": return
+        state=self._bond_guard_state(symbol)
+        if state and self._bond_churn(symbol,state,event_at):
+            self.store.set(f"bond_seed_guard:{symbol}",state)
+
+    def _observe_bond_inventory(self):
+        for sym,ins in self.instruments.items():
+            if ins.kind!="bond" or sym not in self.positions or self.store.seed_state(sym)[1]:
+                continue
+            state=self._bond_guard_state(sym)
+            if not state: continue
+            pos=self.positions[sym]
+            before=state.get("last_pos",pos)
+            changed=pos!=before
+            if pos<before:
+                changed=self._bond_churn(sym,state,time.time()) or changed
+            if pos==0 and dec(state.get("floor","0"))>0:
+                state["floor"]="0"
+                changed=True
+            if changed:
+                state["last_pos"]=pos
+                self.store.set(f"bond_seed_guard:{sym}",state)
+
     async def _seed_bond(self, ins):
         """Buy one unit using a capped IOC; keep normal passive quotes if unable."""
         if ins.kind!="bond": return False
@@ -733,30 +843,57 @@ class Engine:
                 if exc.status==404 and 0<=time.time()-attempted<=30: return True
                 raise
             if str(detail.get("status")).lower() in ("filled","cancelled","canceled","rejected","expired"):
-                self.store.finish_seed(s)
-                LOG.info("%s seed result: %s, filled %s",s,detail.get("status"),detail.get("filled_qty","unknown"))
+                intent=self.store.get(f"bond_seed_intent:{s}",{})
+                filled=integer(detail["filled_qty"])
+                if not 0<=filled<=intent.get("qty",1):
+                    raise RuntimeError("Unexpected bond seed fill quantity")
+                pos=self.positions.get(s)
+                if (pos is None or (intent and (intent.get("oid")!=oid or pos!=intent["base"]+filled))
+                        or (not intent and pos<filled)):
+                    self._seed_notice(s,"IOC terminal; waiting for matching inventory snapshot")
+                    return True
+                state=None
+                if filled:
+                    raw_price=detail.get("avg_fill_price") or intent.get("limit") or detail.get("limit_price")
+                    if raw_price is None:
+                        self._seed_notice(s,"filled IOC missing execution price; awaiting verification")
+                        return True
+                    price=dec(raw_price)
+                    if price<=0: raise ValueError("Invalid seed fill price")
+                    state=self._seed_guard_after_fill(ins,price,pos)
+                self.store.finish_seed(s,state)
+                LOG.info("%s seed result: %s, filled %s",s,detail.get("status"),filled)
             return True
         if self.mode!="quoting" or s in self.paused_symbols or not self.cfg.get("auto_seed_bonds",True):
             return False
         if self.guard.active(s):
             self._seed_notice(s,"bidding-war cooldown; inventory acquisition suspended")
             return False
-        if self.positions.get(s,0)>0:
+        position=self.positions.get(s,0)
+        if position>=self.cfg.get("bond_seed_target",3):
             self._seed_notices.pop(s,None)
+            return False
+        if self._bond_seed_cooldown(s)>0:
+            self._seed_notice(s,"rapid seeded-inventory turnover; acquisition cooling down")
             return False
         if time.time()-attempted<self.cfg.get("bond_seed_cooldown_seconds",60):
             return False
         b=self.books[s]
-        if b.ask is None:
-            self._seed_notice(s,"no seller; working passive bid")
+        own_asks={o.price for o in self.orders if o.symbol==s and o.side=="sell"}
+        external_ask=next((p for p,q in b.asks if p not in own_asks),None)
+        if external_ask is None:
+            self._seed_notice(s,"no verified external seller; working passive bid")
+            return False
+        if position>0 and external_ask<self._bond_exit_floor(ins):
+            self._seed_notice(s,"external ask below seed exit floor; no further acquisition")
             return False
         if b.bid is not None and b.bid>=b.ask:
             self._seed_notice(s,"crossed book; waiting")
             return False
         lower,cap=self.guard.bounds(ins,seed=True)
         # Both the rolling acquisition collar and active anchor band apply.
-        limit=min(ceil_tick(b.ask,ins.tick)+ins.tick,cap)
-        if limit<b.ask or b.ask<lower or not lower<=limit<=cap:
+        limit=min(ceil_tick(external_ask,ins.tick)+ins.tick,cap)
+        if limit<external_ask or external_ask<lower or not lower<=limit<=cap:
             self._seed_notice(s,f"best ask outside acquisition/daily band ({lower:.2f}–{cap:.2f}); working passive bid")
             return False
         existing=[o for o in self.orders if o.symbol==s]
@@ -789,6 +926,7 @@ class Engine:
         self.store.event(fill_line(s,"buy",1,b.ask,before,before+1,paper=True))
         self.cash-=cash_cost(ins,"buy",limit,1)
         self.positions[s]=before+1
+        self.store.set(f"bond_seed_guard:{s}",self._seed_guard_after_fill(ins,b.ask,before+1))
         LOG.info("PAPER seed %s buy 1 @ %s",s,b.ask)
         return True
 
@@ -982,6 +1120,7 @@ class Engine:
         blocked=set()
         for ins in self.instruments.values():
             if self.mode not in ("quoting","liquidating") or self.maintenance_stage(): break
+            self._update_recovery_latch(ins)
             if ins.symbol in self.paused_symbols:
                 blocked.add(ins.symbol)
                 # Reconcile already accepted IOCs; do not create new ones.
@@ -1039,6 +1178,8 @@ class Engine:
                 continue
             if old: qty=old.qty # retain remaining queue quantity
             lo,hi=self.guard.bounds(ins)
+            if ins.kind=="bond" and side=="sell":
+                lo=max(lo,self._bond_exit_floor(ins))
             def hold_existing():
                 if not old or not permitted or qty<=0 or not lo<=old.price<=hi: return None
                 b=self.books[s]
@@ -1093,6 +1234,7 @@ class Engine:
             await self._snapshot()
             self.snapshot_at=time.monotonic()
             self.snapshot_times.append(self.snapshot_at-started)
+            self._observe_bond_inventory()
             self._record_tenure()
             self._credit_events()
             self._observe_adaptive_prices()
@@ -1328,7 +1470,7 @@ class Engine:
                f"Budget {cash('budget')} · per market {cash('per_symbol_cap')} · reserve {cash('cash_reserve')}",
                f"Quote ×{c['quote_quantity']} · futures shorts {flag('allow_futures_short')}",
                f"Futures inventory limit: ±{c.get('futures_position_limit',5)} contracts (including same-side working and pending orders)",
-               f"Inventory recovery {flag('inventory_recovery_enabled',True)} · 1 passive reducing contract · {c.get('inventory_recovery_cooldown_seconds',30)}s mutation cooldown",
+               f"Inventory recovery {flag('inventory_recovery_enabled',True)} · trigger ±{c.get('futures_position_limit',5)} → target ±{self._recovery_target()} · 1 passive contract · {c.get('inventory_recovery_cooldown_seconds',30)}s mutation cooldown",
                f"Recovery reference collar: adverse ≤{pct(min(dec(c['price_collar']),dec(c.get('inventory_recovery_adverse_collar','0.025'))))} · favorable ≤{pct(c.get('inventory_recovery_favorable_collar','0.05'))}",
                f"Markets: {c['futures_symbol']}, {', '.join(c['bond_symbols'])} · bond tick {c['bond_tick']}",
                "**Timing**",
@@ -1343,7 +1485,8 @@ class Engine:
                f"Max anchor drift: futures {pct(self.guard.option('adaptive_futures_max_drift'))} · bonds {pct(self.guard.option('adaptive_bond_max_drift'))} · manual overrides pinned",
                f"Evidence: drift ≤{pct(self.guard.option('adaptive_stability'))} · spread ≤{pct(self.guard.option('adaptive_max_spread'))} · reference agreement ≤{pct(self.guard.option('adaptive_reference_agreement'))}",
                f"Chase guard: {c.get('chase_move_limit',4)} aggressive moves / {c.get('chase_window_seconds',20)}s · {c.get('chase_cooldown_seconds',60)}s cooldown",
-               f"Bond seed {flag('auto_seed_bonds',True)} · {c.get('bond_seed_cooldown_seconds',60)}s retry · default acquisition collar ±{pct(c['price_collar'])}"]
+               f"Bond seed {flag('auto_seed_bonds',True)} · target {c.get('bond_seed_target',3)} · one capped IOC / {c.get('bond_seed_cooldown_seconds',60)}s · acquisition collar ±{pct(c['price_collar'])}",
+               f"Bond churn guard {flag('bond_seed_guard_enabled',True)} · seed cost +{c.get('bond_seed_min_exit_ticks',1)} tick(s) ASK floor · rapid sale {c.get('bond_seed_churn_window_seconds',180)}s → {c.get('bond_seed_churn_cooldown_seconds',300)}s seed cooldown"]
         for label,key in (("Daily collar overrides","daily_price_collars"),("Seed collar overrides","bond_seed_collars")):
             overrides=c.get(key,{})
             if overrides: lines.append(label+": "+", ".join(f"{k} ±{pct(v)}" for k,v in overrides.items()))
@@ -1390,9 +1533,17 @@ class Engine:
                 if self._recovery_required(ins):
                     side=self._recovery_side(ins)
                     band=self.guard.recovery_bounds(ins,side) if side else None
-                    lines.append("Recovery "+(f"{'ASK' if side=='sell' else 'BID'} only · R${band[0]:.2f}–{band[1]:.2f}" if band else "waiting for synchronized position")
+                    lines.append("Recovery "+(f"{'ASK' if side=='sell' else 'BID'} only to ±{self._recovery_target()} · R${band[0]:.2f}–{band[1]:.2f}" if band else "waiting for synchronized position")
                                  +" · "+self._recovery_notices.get(sym,"waiting"))
 
+            if ins.kind=="bond":
+                floor=self._bond_exit_floor(ins)
+                cooldown=self._bond_seed_cooldown(sym)
+                details=f"Inventory {self.positions.get(sym,0)} / seed target {self.cfg.get('bond_seed_target',3)}"
+                if floor>0: details+=f" · seed ASK floor R${floor:.2f}"
+                if cooldown>0: details+=f" · acquisition cooldown {int(cooldown)+1}s"
+                if sym in self._seed_notices: details+=" · "+self._seed_notices[sym]
+                lines.append(details)
             for side,label in (("buy","BID"),("sell","ASK")):
                 best,total=top_depth(book,side)
                 own=[o for o in self.orders if o.symbol==sym and o.side==side and o.status in ("open","partial")]
@@ -1411,6 +1562,8 @@ class Engine:
                         credit="🛡️ recovery · "+self._recovery_notices.get(sym,"waiting")
                     elif ins.kind=="futures" and self._inventory_capacity(ins,side)==0:
                         credit="🛡️ inventory capped / pending reconciliation"
+                    elif ins.kind=="bond" and side=="sell" and self._bond_exit_floor(ins)>0 and target(ins,book,side,None,dec(self.cfg["price_collar"]),(max(effective_lo,self._bond_exit_floor(ins)),effective_hi)) is None:
+                        credit="🛡️ acquisition-cost ASK floor"
                     elif effective_lo>effective_hi or target(ins,book,side,None,dec(self.cfg["price_collar"]),(effective_lo,effective_hi)) is None:
                         credit="🛡️ no eligible in-band quote"
                 lines.append(f"{icon} {label} {market} / {ours} · rival ~{rival} · {credit}")

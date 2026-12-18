@@ -54,5 +54,11 @@
   "inventory_recovery_cooldown_seconds": 30,
   "inventory_recovery_adverse_collar": "0.025",
   "inventory_recovery_favorable_collar": "0.05",
-  "adaptive_release_legacy_tsegs_anchor": true
+  "adaptive_release_legacy_tsegs_anchor": true,
+  "bond_seed_target": 3,
+  "bond_seed_guard_enabled": true,
+  "bond_seed_min_exit_ticks": 1,
+  "bond_seed_churn_window_seconds": 180,
+  "bond_seed_churn_cooldown_seconds": 300,
+  "inventory_recovery_target": 2
 }

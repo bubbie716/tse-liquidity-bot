@@ -46,7 +46,7 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(o.side,o.qty,o.price) for o in self.futures()],[("sell",1,D("54.51"))])
         self.assertIn((I.symbol,"GTC"),self.api.tifs)
         self.assertEqual(self.e.guard.bounds(self.e.instruments[I.symbol]),(D("67.67"),D("53.39")))
-        self.assertIn("Recovery ASK only · R$50.79–54.69",self.e.book_report())
+        self.assertIn("Recovery ASK only to ±2 · R$50.79–54.69",self.e.book_report())
         self.assertIn("Inventory recovery On",self.e.config_report())
         self.assertEqual({o.side for o in self.e.orders if o.symbol==B.symbol},{"buy","sell"})
         await self.e._snapshot()
@@ -73,9 +73,16 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.release_cooldown()
         await self.e.cycle()
         self.assertEqual(self.api.pos[I.symbol],5)
+        self.assertTrue(self.e._recovery_required(self.e.instruments[I.symbol]))
+        for expected in (4,3,2):
+            await self.e._snapshot()
+            self.api.fill(self.futures()[0].id)
+            self.release_cooldown()
+            await self.e.cycle()
+            self.assertEqual(self.api.pos[I.symbol],expected)
         self.assertEqual(self.futures(),[])
         self.assertFalse(self.e._recovery_required(self.e.instruments[I.symbol]))
-        self.assertEqual([t for s,t in self.api.tifs if s==I.symbol],["GTC","GTC"])
+        self.assertEqual([t for s,t in self.api.tifs if s==I.symbol],["GTC"]*5)
 
     async def test_confirm_lagged_fill_before_next_order(self):
         await self.start()

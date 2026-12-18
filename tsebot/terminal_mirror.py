@@ -50,6 +50,9 @@ def pretty_terminal(record, text):
     if text.startswith("Adaptive price "):
         symbol,detail=text.removeprefix("Adaptive price ").split(": ",1)
         return f"🛡️ **{symbol}** · adaptive price · {detail}"
+    if text.startswith("Bond churn guard "):
+        symbol,detail=text.removeprefix("Bond churn guard ").split(": ",1)
+        return f"🛡️ **{symbol}** · bond churn · {detail}"
     if text.startswith("Inventory recovery "):
         symbol,detail=text.removeprefix("Inventory recovery ").split(": ",1)
         return f"🛡️ **{symbol}** · recovery · {detail}"

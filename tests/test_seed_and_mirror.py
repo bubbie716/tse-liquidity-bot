@@ -26,7 +26,7 @@ class SeedTests(unittest.IsolatedAsyncioTestCase):
         self.tmp=tempfile.TemporaryDirectory()
         self.db=Store(Path(self.tmp.name)/"db")
         self.api=SeedExchange()
-        self.cfg={**CFG,"auto_seed_bonds":True,"bond_seed_cooldown_seconds":60}
+        self.cfg={**CFG,"auto_seed_bonds":True,"bond_seed_cooldown_seconds":60,"bond_seed_guard_enabled":False,"bond_seed_target":1}
         self.e=Engine(self.api,self.db,self.cfg,live=True)
         self.e.maintenance_stage=lambda:None
         await self.e.cycle()

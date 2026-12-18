@@ -54,7 +54,7 @@ class InventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([o.side for o in self.futures()],["buy"])
         self.assertIn("blocked ASK",self.e.status())
 
-    async def test_cap_cancels_existing_bid_and_resumes_when_below_cap(self):
+    async def test_cap_cancels_existing_bid_and_resumes_at_inner_target(self):
         await self.start(4)
         bid=next(o for o in self.futures() if o.side=="buy")
         self.api.pos[I.symbol]=5
@@ -64,6 +64,11 @@ class InventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual({o.side for o in self.futures()},{"sell"})
         self.api.pos[I.symbol]=4
         await self.e.cycle()
+        self.assertEqual({o.side for o in self.futures()},{"sell"})
+        self.api.pos[I.symbol]=2
+        await self.e.cycle()
+        self.assertIsNone(self.e._recovery_latch)
+        await self.e.cycle() # allow replacement ask confirmation before adding bid
         self.assertEqual({o.side for o in self.futures()},{"buy","sell"})
 
     async def test_remaining_and_pending_contracts_count(self):

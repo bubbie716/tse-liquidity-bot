@@ -161,3 +161,7 @@ See [INVENTORY-UPGRADE.md](INVENTORY-UPGRADE.md) for the default five-contract p
 ## Inventory recovery and missing-credit cross-check
 
 See [INVENTORY-RECOVERY.md](INVENTORY-RECOVERY.md) for the automatic one-contract passive recovery path for excess TXX inventory, the legacy TSEGS pin release, and the read-only public leaderboard diagnostics.
+
+## Bond buffer & hysteresis update
+
+See [BOND-BUFFER.md](BOND-BUFFER.md) for cap-triggered futures recovery to ±2, three-unit bond acquisition targets and the acquisition-price/rapid-turnover detectors. This supersedes the earlier one-unit seed target and recovery-at-excess-only behavior.

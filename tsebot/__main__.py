@@ -12,7 +12,7 @@ from .api import TSE
 from .store import Store
 from .engine import Engine
 from .model import dec
-from .guards import ADAPTIVE_DEFAULTS, RECOVERY_DEFAULTS
+from .guards import ADAPTIVE_DEFAULTS, RECOVERY_DEFAULTS, BOND_BUFFER_DEFAULTS
 from .terminal_mirror import TerminalMirror
 
 LOG=logging.getLogger("tsebot")
@@ -64,8 +64,11 @@ def load_config(path):
               "daily_price_collar":cfg["price_collar"],"daily_price_collars":{},
               "bond_seed_collars":{},"daily_reference_overrides":{},
               "chase_move_limit":4,"chase_window_seconds":20,"chase_cooldown_seconds":60}
-    for k,v in {**defaults,**ADAPTIVE_DEFAULTS,**RECOVERY_DEFAULTS}.items(): cfg.setdefault(k,v)
-    for k in ("tenure_repost_enabled","lock_shift_enabled","adaptive_price_enabled","inventory_recovery_enabled","adaptive_release_legacy_tsegs_anchor"):
+    for k,v in {**defaults,**ADAPTIVE_DEFAULTS,**RECOVERY_DEFAULTS,**BOND_BUFFER_DEFAULTS}.items(): cfg.setdefault(k,v)
+    cfg.setdefault("inventory_recovery_target",min(2,max(0,cfg["futures_position_limit"]-1)))
+    if type(cfg["inventory_recovery_target"]) is not int or not 0<=cfg["inventory_recovery_target"]<cfg["futures_position_limit"]:
+        raise ValueError("inventory_recovery_target must be a nonnegative integer below futures_position_limit")
+    for k in ("tenure_repost_enabled","lock_shift_enabled","adaptive_price_enabled","inventory_recovery_enabled","adaptive_release_legacy_tsegs_anchor","bond_seed_guard_enabled"):
         if not isinstance(cfg[k],bool): raise ValueError(f"{k} must be boolean")
     for key,lo,hi in (("tenure_poll_seconds",2,30),("tenure_stall_seconds",10,300),
                       ("tenure_max_age_seconds",5,120),("repost_cooldown_seconds",10,3600),
@@ -73,6 +76,8 @@ def load_config(path):
                       ("lock_shift_cooldown_seconds",20,3600),("lock_shift_max_position",1,35),
                       ("futures_position_limit",1,100),("adaptive_confirm_seconds",60,1800),
                       ("inventory_recovery_cooldown_seconds",15,600),
+                      ("bond_seed_target",1,20),("bond_seed_min_exit_ticks",1,100),
+                      ("bond_seed_churn_window_seconds",30,1800),("bond_seed_churn_cooldown_seconds",60,3600),
                       ("chase_move_limit",2,20),("chase_window_seconds",5,120),
                       ("chase_cooldown_seconds",10,600)):
         if type(cfg[key]) is not int or not lo<=cfg[key]<=hi:
