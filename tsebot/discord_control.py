@@ -1,0 +1,113 @@
+"""Owner-only guild-scoped Discord controls."""
+import asyncio
+import json
+import logging
+import os
+import discord
+from discord import app_commands
+from .terminal_mirror import normalize_queued_line
+LOG=logging.getLogger(__name__)
+
+def make_client(engine):
+    owner=int(os.environ["DISCORD_OWNER_ID"])
+    guild_id=int(os.environ["DISCORD_GUILD_ID"])
+    report_id=int(os.getenv("DISCORD_REPORT_CHANNEL_ID") or 0)
+    guild=discord.Object(id=guild_id)
+    intents=discord.Intents.none()
+    intents.guilds=True
+    client=discord.Client(intents=intents)
+    tree=app_commands.CommandTree(client)
+    report_task=None
+
+    async def authorized(i):
+        if i.user.id!=owner or i.guild_id!=guild_id:
+            await i.response.send_message("Not authorized.",ephemeral=True)
+            return False
+        return True
+
+    def register(name, description, fn):
+        async def callback(i:discord.Interaction):
+            if not await authorized(i): return
+            await i.response.defer(ephemeral=True)
+            try:
+                value=fn()
+                if asyncio.iscoroutine(value): value=await value
+                text=str(value)
+                # Discord messages have a 2,000 character limit.
+                for n in range(0,min(len(text),10000),1900):
+                    await i.followup.send(text[n:n+1900],ephemeral=True,allowed_mentions=discord.AllowedMentions.none())
+                if len(text)>10000: await i.followup.send("Output truncated; inspect logs or exchange dashboard.",ephemeral=True)
+            except Exception as e:
+                await i.followup.send(f"Failed: {str(e)[:1500]}",ephemeral=True)
+        tree.add_command(app_commands.Command(name=name,description=description,callback=callback),guild=guild)
+
+    register("start","Enable liquidity quoting in the configured mode.",engine.start)
+    register("stop","Pause and cancel only bot-managed orders.",engine.stop)
+    register("emergency","Pause immediately and verify managed order cancellations.",engine.stop)
+    register("liquidate","Pause quoting and place passive inventory-reducing limits.",lambda:engine.start(liquidate=True))
+    register("status","Show current mode and latest data health.",engine.status)
+    register("risk","Show worst-side unleveraged notional exposure.",engine.risk_report)
+    register("positions","Show current selected-instrument positions.",engine.position_report)
+    register("orders","Show managed working orders.",engine.order_report)
+    register("profit","Show NAV change since the first bot snapshot.",engine.profit_report)
+    register("bounties","Show observed best-price time (not credited FIFO tenure).",engine.bounty_report)
+    register("standings","Show credited bounty standings for the selected markets only.", engine.standings_report)
+    register("payouts","Show latest official personal payouts in live mode.",
+             lambda:json.dumps(engine.payout_rows,indent=2,default=str) if engine.payout_rows is not None else "No authenticated payout data yet.")
+    register("opportunities","Rank sides by historical daily bounty payout.",engine.opportunity_report)
+    register("config","Show startup configuration; edit config.json and restart to change.",
+             lambda:json.dumps(engine.cfg,indent=2))
+
+    flush_lock=asyncio.Lock()
+
+    async def flush_logs():
+        if not report_id or not client.is_ready(): return
+        async with flush_lock:
+            channel=client.get_channel(report_id) or await client.fetch_channel(report_id)
+            if getattr(getattr(channel,"guild",None),"id",None)!=guild_id:
+                LOG.error("Log channel is outside configured guild"); return
+            # Batch terminal and event lines, independent of trading. Bounded each pass.
+            for _ in range(10):
+                batch=engine.store.pending_events(12)
+                if not batch: return
+                messages=[]
+                ids=[]
+                size=0
+                for event_id,line in batch:
+                    line=normalize_queued_line(line)
+                    if not line:
+                        ids.append(event_id)
+                        continue
+                    line=line[:1800]
+                    if size+len(line)+1>1900 and messages: break
+                    messages.append(line)
+                    ids.append(event_id)
+                    size+=len(line)+1
+                if messages:
+                    await channel.send("\n".join(messages),allowed_mentions=discord.AllowedMentions.none())
+                engine.store.mark_sent(ids)
+    client.flush_logs=flush_logs
+
+    async def reports():
+        while not client.is_closed():
+            try:
+                await flush_logs()
+            except Exception as e:
+                LOG.warning("Discord log delivery failed: %s",type(e).__name__)
+                await asyncio.sleep(5)
+            await asyncio.sleep(0.5)
+
+    announced=False
+    @client.event
+    async def on_ready():
+        nonlocal report_task, announced
+        LOG.info("Discord ready as %s",client.user)
+        try:
+            if not announced:
+                engine.store.event(f"🤖 **Bot online** · {'LIVE' if engine.live else 'PAPER'}")
+                announced=True
+            await tree.sync(guild=guild)
+            if not report_task or report_task.done(): report_task=asyncio.create_task(reports())
+        except Exception as e:
+            LOG.error("Discord command sync failed: %s",type(e).__name__)
+    return client

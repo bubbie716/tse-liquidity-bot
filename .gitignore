@@ -1,0 +1,14 @@
+.env
+.venv/
+__pycache__/
+*.sqlite*
+*.log
+data/
+.env.*
+!.env.example
+*.db
+*.db-*
+*.sqlite3
+.DS_Store
+actions-runner/
+config.local.json

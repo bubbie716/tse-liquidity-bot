@@ -1,0 +1,23 @@
+{
+  "budget": 10000,
+  "per_symbol_cap": 2500,
+  "cash_reserve": 100,
+  "quote_quantity": 1,
+  "poll_seconds": 1,
+  "metadata_seconds": 60,
+  "bounty_refresh_seconds": 300,
+  "standings_seconds": 30,
+  "futures_symbol": "TXX.3",
+  "bond_symbols": [],
+  "bond_tick": "0.01",
+  "price_collar": "0.025",
+  "max_failures": 3,
+  "allow_futures_short": true,
+  "auto_start_paper": true,
+  "maintenance_timezone": "America/New_York",
+  "maintenance_start": "01:00",
+  "maintenance_end": "02:00",
+  "maintenance_cancel_lead_seconds": 60,
+  "auto_seed_bonds": true,
+  "bond_seed_cooldown_seconds": 60
+}

@@ -1,0 +1,199 @@
+import argparse
+import asyncio
+import fcntl
+import json
+import logging
+import os
+from pathlib import Path
+import signal
+from datetime import time as clocktime
+from zoneinfo import ZoneInfo
+from .api import TSE
+from .store import Store
+from .engine import Engine
+from .model import dec
+from .terminal_mirror import TerminalMirror
+
+LOG=logging.getLogger("tsebot")
+
+def envfile(path):
+    if not path.exists(): return
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(path,override=False)
+    except ImportError:
+        # Simple KEY=VALUE support for a dry-run without optional dependencies.
+        for line in path.read_text().splitlines():
+            line=line.strip()
+            if not line or line.startswith("#") or "=" not in line: continue
+            k,v=line.split("=",1)
+            os.environ.setdefault(k.strip(),v.strip().strip('"').strip("'"))
+
+def load_config(path):
+    cfg=json.loads(path.read_text())
+    if not 0.5 <= float(cfg["poll_seconds"]) <= 60: raise ValueError("poll_seconds must be 0.5–60")
+    if not 1 <= int(cfg["quote_quantity"]) <= 100 or int(cfg["quote_quantity"])!=cfg["quote_quantity"]: raise ValueError("invalid quote_quantity")
+    if not 0 < dec(cfg["budget"]) <= 10000: raise ValueError("budget must be positive and <= $10,000")
+    if not 0 < dec(cfg["per_symbol_cap"]) <= dec(cfg["budget"]): raise ValueError("invalid per_symbol_cap")
+    if not 0 <= dec(cfg["cash_reserve"]) < dec(cfg["budget"]): raise ValueError("invalid cash_reserve")
+    if not 0 < dec(cfg["price_collar"]) <= dec("0.1"): raise ValueError("price_collar must be > 0 and <= 0.1")
+    if cfg["futures_symbol"]!="TXX.3": raise ValueError("V1 supports only TXX.3 and bonds")
+    if not isinstance(cfg["bond_symbols"],list) or not all(isinstance(s,str) for s in cfg["bond_symbols"]): raise ValueError("invalid bond_symbols")
+    if dec(cfg["bond_tick"])<=0: raise ValueError("invalid bond_tick")
+    if min(cfg["metadata_seconds"],cfg["standings_seconds"],cfg["bounty_refresh_seconds"])<10: raise ValueError("report/metadata refresh must be >=10s")
+    if not isinstance(cfg["max_failures"],int) or cfg["max_failures"]<1: raise ValueError("max_failures must be positive integer")
+    ZoneInfo(cfg["maintenance_timezone"])
+    start=clocktime.fromisoformat(cfg["maintenance_start"])
+    end=clocktime.fromisoformat(cfg["maintenance_end"])
+    if start==end or start.second or end.second:
+        raise ValueError("invalid maintenance window")
+    if not 0 <= cfg["maintenance_cancel_lead_seconds"] <= 600:
+        raise ValueError("invalid preclose lead")
+    cfg.setdefault("auto_seed_bonds",True)
+    cfg.setdefault("bond_seed_cooldown_seconds",60)
+    if not isinstance(cfg["auto_seed_bonds"],bool):
+        raise ValueError("auto_seed_bonds must be boolean")
+    if not isinstance(cfg["bond_seed_cooldown_seconds"],(int,float)) or cfg["bond_seed_cooldown_seconds"]<10:
+        raise ValueError("bond_seed_cooldown_seconds must be >=10")
+    return cfg
+
+async def main(args, cfg, db):
+    api=TSE(os.getenv("TSE_API_KEY",""))
+    store=Store(db)
+    reporting_api=TSE(api.key,max_connections=4) if args.command=="run" else None
+    engine=Engine(api,store,cfg,live=args.live,log_api=reporting_api)
+    mirror=None
+    mirror_task=None
+    try:
+        if args.command=="run" and os.getenv("DISCORD_TOKEN") and os.getenv("DISCORD_REPORT_CHANNEL_ID"):
+            mirror=TerminalMirror(store)
+            logging.getLogger().addHandler(mirror)
+            mirror_task=asyncio.create_task(mirror.run())
+        if args.live and not api.key:
+            raise ValueError("Set TSE_API_KEY in .env before using --live")
+        if args.command=="check":
+            await engine.refresh_metadata()
+            print("Public market metadata:")
+            for s,i in engine.instruments.items():
+                b=await api.book(i)
+                print(f"  {s} {i.kind}: bid={b.bid}, ask={b.ask}, reference={i.ref}, tick={i.tick}, multiplier={i.multiplier}")
+            if args.live:
+                raw=await api.orders_raw()
+                p=await api.portfolio()
+                print(f"Exchange reports available balance: {p['available_balance']}, NAV: {p.get('total_value','unknown')}")
+                print(f"Active account orders: {len(raw)} (managed: {sum(str(x['order_id']) in store.managed() for x in raw)})")
+                # Read-only raw futures positions optional for diagnosing undocumented response fields.
+                if args.show_positions_schema:
+                    raw_positions=await api.req("GET","futures/positions",auth=True)
+                    print("Raw futures position response (private):",json.dumps(raw_positions,default=str,indent=2))
+                print("Normalized selected positions:",await api.positions(engine.instruments))
+                print("Exchange trading permissions:",await api.req("GET","account/permissions",auth=True))
+                print("Unresolved journal entries:",len(store.uncertain()))
+            print("Read-only check complete. No orders sent.")
+            return
+        if args.command=="reconcile":
+            if not args.live or not args.confirm:
+                raise ValueError("Use reconcile --live --confirm only after manually reviewing TSE")
+            raw=await api.orders_raw()
+            if raw: raise ValueError("Account has active orders; manually cancel/review first")
+            for oid in store.unseen():
+                detail=await api.order(oid)
+                if detail.get("status") not in ("filled","cancelled","rejected"):
+                    raise ValueError(f"Known accepted order {oid} is not terminal")
+                store.seen(oid)
+            store.acknowledge()
+            print("Unresolved writes marked manually reviewed. Check inventory again before starting.")
+            return
+
+        if args.command=="once":
+            await engine.cycle() # paused, no order mutations
+            print(engine.status())
+            print(engine.position_report())
+            print(engine.risk_report())
+            return
+
+        in_maintenance=bool(engine.maintenance_stage())
+        if in_maintenance:
+            await engine.maintenance_gate()
+        if args.live and not in_maintenance:
+            result=await engine.stop() # cancel orphaned bot-managed quotes before re-arming
+            LOG.info("Startup cleanup: %s",result)
+            if result.startswith("Cancellation not fully"):
+                raise RuntimeError("Startup cleanup incomplete; inspect the exchange before restarting")
+        if not in_maintenance:
+            await engine.cycle() # check schema/auth before writing
+        token=os.getenv("DISCORD_TOKEN","")
+        if args.live and not token and not args.autostart:
+            raise ValueError("Use --autostart for headless live mode, or configure Discord and /start")
+        if args.autostart or (not args.live and cfg["auto_start_paper"]):
+            LOG.info(await engine.start())
+        stop_event=asyncio.Event()
+        loop=asyncio.get_running_loop()
+        for sig in (signal.SIGINT,signal.SIGTERM):
+            loop.add_signal_handler(sig,stop_event.set)
+        tasks=[asyncio.create_task(engine.run()),asyncio.create_task(stop_event.wait())]
+        client=None
+        if token:
+            if not os.getenv("DISCORD_OWNER_ID") or not os.getenv("DISCORD_GUILD_ID"):
+                raise ValueError("Discord token requires owner ID and guild ID")
+            from .discord_control import make_client
+            client=make_client(engine)
+            tasks.append(asyncio.create_task(client.start(token)))
+        LOG.info(engine.status())
+        done,pending=await asyncio.wait(tasks,return_when=asyncio.FIRST_COMPLETED)
+        try:
+            for t in done: t.result()
+        finally:
+            engine.shutdown=True
+            # Stop after any currently executing cycle releases the engine lock.
+            LOG.info("Shutdown: %s",await engine.stop())
+            if mirror: mirror.drain()
+            if client:
+                try:
+                    await asyncio.wait_for(client.flush_logs(),timeout=4)
+                except Exception:
+                    pass # pending outbox events persist for the next process
+                await client.close()
+            for t in pending: t.cancel()
+            await asyncio.gather(*pending,return_exceptions=True)
+    finally:
+        if mirror:
+            mirror.detach()
+        if mirror_task:
+            mirror_task.cancel()
+            await asyncio.gather(mirror_task,return_exceptions=True)
+        if reporting_api: await reporting_api.close()
+        await api.close()
+        store.db.close()
+
+def cli():
+    parser=argparse.ArgumentParser(description="DemocracyCraft TSE liquidity-bounty bot")
+    parser.add_argument("command",choices=["check","once","run","reconcile"])
+    parser.add_argument("--live",action="store_true",help="Enable authenticated live mode (default is paper)")
+    parser.add_argument("--autostart",action="store_true",help="Arm quoting immediately on run")
+    parser.add_argument("--confirm",action="store_true",help="Confirm manual review for reconcile")
+    parser.add_argument("--show-positions-schema",action="store_true",help="Show raw local futures position response during check")
+    parser.add_argument("--config",default="config.json")
+    parser.add_argument("--data-dir",default="data")
+    args=parser.parse_args()
+    logging.basicConfig(level=logging.INFO,format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    # Avoid httpx logging URLs/headers and Discord noisy logs.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    envfile(Path(".env"))
+    try:
+        cfg=load_config(Path(args.config))
+        directory=Path(args.data_dir)
+        directory.mkdir(parents=True,exist_ok=True)
+        mode="live" if args.live else "paper"
+        # One process per database. Linux/macOS (TRIGKEY runs Ubuntu).
+        with (directory/f"{mode}.lock").open("a") as lockfile:
+            fcntl.flock(lockfile,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            asyncio.run(main(args,cfg,directory/f"{mode}.sqlite3"))
+    except KeyboardInterrupt:
+        pass
+    except Exception as e:
+        LOG.error("%s",e)
+        raise SystemExit(1)
+
+if __name__=="__main__":
+    cli()

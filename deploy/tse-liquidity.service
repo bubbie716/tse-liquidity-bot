@@ -1,0 +1,17 @@
+[Unit]
+Description=TSE Liquidity Bounty Bot (paper by default)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/tse-liquidity-bot
+ExecStart=%h/tse-liquidity-bot/.venv/bin/python -m tsebot run
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+UMask=0077
+NoNewPrivileges=true
+
+[Install]
+WantedBy=default.target
