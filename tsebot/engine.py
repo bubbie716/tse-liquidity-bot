@@ -1226,7 +1226,7 @@ class Engine:
             if moved:
                 self.tenure.reset_symbol(sym)
                 self._lock_intent.pop(sym,None)
-                LOG.info("Adaptive price %s: anchor %s → %s; confirmed reference %s",sym,*moved,ins.ref)
+                LOG.info("Adaptive price %s: anchor %s → %s; confirmed reference %s · %s",sym,*moved,ins.ref,self.guard.adaptation_status(ins,et_day))
 
     async def cycle(self):
         async with self.lock:
@@ -1484,6 +1484,7 @@ class Engine:
                f"Adaptive {flag('adaptive_price_enabled',True)} · {self.guard.option('adaptive_confirm_seconds')}s confirmation + 3 reference reads · {pct(self.guard.option('adaptive_step_limit'))} max step",
                f"Max anchor drift: futures {pct(self.guard.option('adaptive_futures_max_drift'))} · bonds {pct(self.guard.option('adaptive_bond_max_drift'))} · manual overrides pinned",
                f"Evidence: drift ≤{pct(self.guard.option('adaptive_stability'))} · spread ≤{pct(self.guard.option('adaptive_max_spread'))} · reference agreement ≤{pct(self.guard.option('adaptive_reference_agreement'))}",
+               f"One-sided futures confirmation {flag('adaptive_futures_one_sided_enabled',True)} · no own orders · ≥120s / 3 reads · reference agreement ≤1%",
                f"Chase guard: {c.get('chase_move_limit',4)} aggressive moves / {c.get('chase_window_seconds',20)}s · {c.get('chase_cooldown_seconds',60)}s cooldown",
                f"Bond seed {flag('auto_seed_bonds',True)} · target {c.get('bond_seed_target',3)} · one capped IOC / {c.get('bond_seed_cooldown_seconds',60)}s · acquisition collar ±{pct(c['price_collar'])}",
                f"Bond churn guard {flag('bond_seed_guard_enabled',True)} · seed cost +{c.get('bond_seed_min_exit_ticks',1)} tick(s) ASK floor · rapid sale {c.get('bond_seed_churn_window_seconds',180)}s → {c.get('bond_seed_churn_cooldown_seconds',300)}s seed cooldown"]

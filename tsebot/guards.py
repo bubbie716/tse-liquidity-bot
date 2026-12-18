@@ -22,6 +22,7 @@ RECOVERY_DEFAULTS={
 
 ADAPTIVE_DEFAULTS={
     "adaptive_price_enabled": True,
+    "adaptive_futures_one_sided_enabled": True,
     "adaptive_confirm_seconds": 120,
     "adaptive_step_limit": "0.05",
     "adaptive_futures_max_drift": "0.25",
@@ -39,6 +40,7 @@ class Candidate:
     last: float
     metadata_at: float
     reads: int = 1
+    evidence: str = "two-sided"
 
 @dataclass
 class Chase:
@@ -146,22 +148,44 @@ class PriceGuard:
             return block("reference within band")
         if abs(ins.ref/base-1)>self.max_drift(ins):
             return block("reference exceeds daily adaptive drift cap")
-        ext=self.external_mid(book,[o for o in orders if o.symbol==ins.symbol])
+        own=[o for o in orders if o.symbol==ins.symbol]
+        ext=self.external_mid(book,own)
+        evidence="two-sided"
+        agreement=dec(self.option("adaptive_reference_agreement"))
+        wait=self.option("adaptive_confirm_seconds")
         if ext is None:
-            return block("waiting for two-sided external book")
-        mid,spread=ext
+            # Narrow escape from a one-sided futures deadlock: require an actually
+            # empty side (not merely a side filtered out because we own it), a
+            # confirmed outside-band reference and no own active/pending quotes.
+            # This path never supplies evidence for bonds or a crossed book.
+            one_sided=(book.bid is None)!=(book.ask is None)
+            if not (self.option("adaptive_futures_one_sided_enabled") and ins.kind=="futures"
+                    and ins.symbol==self.cfg["futures_symbol"] and ref_outside and one_sided and not own):
+                return block("waiting for two-sided external book")
+            evidence="one-sided BID" if book.bid is not None else "one-sided ASK"
+            mid=book.bid if book.bid is not None else book.ask
+            # A single quote cannot measure spread. Instead require the stricter
+            # reference agreement/stability limits and full confirmation duration.
+            if mid<=0:
+                return block("invalid one-sided external quote")
+            spread=0
+            agreement=min(agreement,D("0.01"))
+            drift=min(drift,D("0.005"))
+            wait=max(wait,120)
+        else:
+            mid,spread=ext
         if not ref_outside and not ((mid>upper and ins.ref>anchor) or (mid<lower and ins.ref<anchor)):
             return block("reference within band")
         if spread>dec(self.option("adaptive_max_spread")):
             return block("external spread too wide")
-        if abs(mid/ins.ref-1)>dec(self.option("adaptive_reference_agreement")):
-            return block("reference and external book disagree")
+        if abs(mid/ins.ref-1)>agreement:
+            return block("reference and external book disagree" + (f" ({evidence})" if evidence!="two-sided" else ""))
         gap=max(5,self.cfg["poll_seconds"]*3+2)
         candidate=self._candidates.get(key)
-        if (candidate is None or not 0<=now-candidate.last<=gap or metadata_at<candidate.metadata_at
+        if (candidate is None or candidate.evidence!=evidence or not 0<=now-candidate.last<=gap or metadata_at<candidate.metadata_at
                 or abs(ins.ref/candidate.ref-1)>drift or abs(mid/candidate.mid-1)>drift):
             self.reset_adaptation(ins.symbol)
-            candidate=Candidate(ins.ref,mid,now,now,metadata_at)
+            candidate=Candidate(ins.ref,mid,now,now,metadata_at,evidence=evidence)
             self._candidates[key]=candidate
         else:
             candidate.last=now
@@ -169,9 +193,9 @@ class PriceGuard:
                 candidate.reads+=1
                 candidate.metadata_at=metadata_at
         elapsed=now-candidate.since
-        wait=self.option("adaptive_confirm_seconds")
         if elapsed<wait or candidate.reads<3:
-            self._reasons[ins.symbol]=f"confirming {min(int(elapsed),wait)}/{wait}s · {min(candidate.reads,3)}/3 reference reads"
+            prefix=f"{evidence} " if evidence!="two-sided" else ""
+            self._reasons[ins.symbol]=f"{prefix}confirming {min(int(elapsed),wait)}/{wait}s · {min(candidate.reads,3)}/3 reference reads"
             return None
         step=dec(self.option("adaptive_step_limit"))
         # Use the confirmed reference, but bound each adjustment and total
@@ -182,7 +206,7 @@ class PriceGuard:
             return block("daily adaptive drift cap reached")
         self.store.set(f"adaptive_ref:{et_day}:{ins.symbol}:{ins.ident}",{"base":str(base),"anchor":str(chosen)})
         self._adaptive[key]=chosen
-        self.reset_adaptation(ins.symbol,"anchor adjusted; reassessing")
+        self.reset_adaptation(ins.symbol,f"anchor adjusted; reassessing ({evidence})")
         return anchor,chosen
 
 

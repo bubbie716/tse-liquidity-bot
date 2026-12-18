@@ -68,7 +68,7 @@ def load_config(path):
     cfg.setdefault("inventory_recovery_target",min(2,max(0,cfg["futures_position_limit"]-1)))
     if type(cfg["inventory_recovery_target"]) is not int or not 0<=cfg["inventory_recovery_target"]<cfg["futures_position_limit"]:
         raise ValueError("inventory_recovery_target must be a nonnegative integer below futures_position_limit")
-    for k in ("tenure_repost_enabled","lock_shift_enabled","adaptive_price_enabled","inventory_recovery_enabled","adaptive_release_legacy_tsegs_anchor","bond_seed_guard_enabled"):
+    for k in ("tenure_repost_enabled","lock_shift_enabled","adaptive_price_enabled","adaptive_futures_one_sided_enabled","inventory_recovery_enabled","adaptive_release_legacy_tsegs_anchor","bond_seed_guard_enabled"):
         if not isinstance(cfg[k],bool): raise ValueError(f"{k} must be boolean")
     for key,lo,hi in (("tenure_poll_seconds",2,30),("tenure_stall_seconds",10,300),
                       ("tenure_max_age_seconds",5,120),("repost_cooldown_seconds",10,3600),
