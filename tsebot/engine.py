@@ -771,7 +771,11 @@ class Engine:
                 or self.mode=="liquidating"):
             return ZERO
         state=self._bond_guard_state(ins.symbol)
-        return dec(state.get("floor","0"))
+        legacy_floor=dec(state.get("floor","0"))
+        if legacy_floor<=ZERO: return ZERO
+        # Stored floor is rounded seed cost plus the historical tick premium.
+        cost=max(ZERO,legacy_floor-ins.tick*self.cfg.get("bond_seed_min_exit_ticks",1))
+        return ceil_tick(cost*D("0.9975"),ins.tick)
 
     def _bond_seed_cooldown(self,symbol):
         if not self.cfg.get("bond_seed_guard_enabled",True): return 0
@@ -1487,7 +1491,7 @@ class Engine:
                f"One-sided futures confirmation {flag('adaptive_futures_one_sided_enabled',True)} · no own orders · ≥120s / 3 reads · reference agreement ≤1%",
                f"Chase guard: {c.get('chase_move_limit',4)} aggressive moves / {c.get('chase_window_seconds',20)}s · {c.get('chase_cooldown_seconds',60)}s cooldown",
                f"Bond seed {flag('auto_seed_bonds',True)} · target {c.get('bond_seed_target',3)} · one capped IOC / {c.get('bond_seed_cooldown_seconds',60)}s · acquisition collar ±{pct(c['price_collar'])}",
-               f"Bond churn guard {flag('bond_seed_guard_enabled',True)} · seed cost +{c.get('bond_seed_min_exit_ticks',1)} tick(s) ASK floor · rapid sale {c.get('bond_seed_churn_window_seconds',180)}s → {c.get('bond_seed_churn_cooldown_seconds',300)}s seed cooldown"]
+               f"Bond churn guard {flag('bond_seed_guard_enabled',True)} · seed cost less 0.25% ASK floor (before fees) · rapid sale {c.get('bond_seed_churn_window_seconds',180)}s → {c.get('bond_seed_churn_cooldown_seconds',300)}s seed cooldown"]
         for label,key in (("Daily collar overrides","daily_price_collars"),("Seed collar overrides","bond_seed_collars")):
             overrides=c.get(key,{})
             if overrides: lines.append(label+": "+", ".join(f"{k} ±{pct(v)}" for k,v in overrides.items()))
