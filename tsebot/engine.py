@@ -55,6 +55,9 @@ class Engine:
         self._futures_expected=None
         self._futures_unconfirmed={}
         self._futures_reconcile_probe=None
+        self._futures_exit_only=bool(self.store.get("futures_exit_only",False))
+        self._futures_exit_ioc=self.store.get("futures_exit_ioc")
+        self._futures_exit_notice=""
         self._metadata_day=None
         self.credit_sample_at=-1e9
         self._lock_intent={}
@@ -403,10 +406,15 @@ class Engine:
         twice. Unresolved orders remain reserved on their own side.
         """
         symbol=self.cfg["futures_symbol"]
-        if symbol not in self.positions or symbol not in positions:
+        if symbol not in positions:
             self._futures_reconcile_probe=None
             return
-        prior=self.positions[symbol]
+        exit_ioc=self.store.get("futures_exit_ioc")
+        if exit_ioc is not None and not isinstance(exit_ioc,dict):
+            raise RuntimeError("Invalid persisted TXX.3 exit IOC state")
+        prior=self.positions.get(symbol)
+        if prior is None:
+            prior=(exit_ioc or {}).get("expected_position",(exit_ioc or {}).get("baseline",positions[symbol]))
         reported=positions[symbol]
         expected=self._futures_expected if self._futures_expected is not None else prior
         fresh={o.id:o for o in normalized if o.symbol==symbol}
@@ -418,6 +426,8 @@ class Engine:
         lock=self.store.lock_ioc(symbol)
         if lock:
             previous.pop(lock[0],None)
+        if exit_ioc:
+            previous.pop(str(exit_ioc.get("oid","")),None)
         unresolved={}
         observed=False
         for old in previous.values():
@@ -449,7 +459,70 @@ class Engine:
             if filled:
                 observed=True
                 expected+=filled if old.side=="buy" else -filled
-        tracking=observed or bool(unresolved) or self._futures_expected is not None
+        if exit_ioc:
+            oid=str(exit_ioc.get("oid",""))
+            requested=integer(exit_ioc.get("qty",0))
+            side=str(exit_ioc.get("side","" )).lower()
+            if not oid or requested<=0 or side not in ("buy","sell"):
+                raise RuntimeError("Invalid persisted TXX.3 exit IOC details")
+            current=fresh.get(oid)
+            terminal=False
+            detail={}
+            if current is not None:
+                cumulative=requested-current.qty
+                status=current.status
+                if status not in ("pending","open","partial","pending_trigger","triggered"):
+                    raise RuntimeError("Unexpected TXX.3 exit IOC status")
+                unresolved[oid]=current
+            else:
+                try:
+                    detail=await self.api.order(oid)
+                except APIError as exc:
+                    if exc.status!=404: raise
+                status=str(detail.get("status","")).lower()
+                if status=="filled":
+                    cumulative=integer(detail.get("filled_qty",requested))
+                    terminal=True
+                elif status in ("cancelled","canceled","expired","rejected"):
+                    if "filled_qty" not in detail:
+                        old=Order(oid,self.instruments[symbol].ident,symbol,side,
+                                  dec(exit_ioc.get("price")),requested,"pending")
+                        unresolved[oid]=old
+                        cumulative=integer(exit_ioc.get("accounted_filled",0))
+                    else:
+                        cumulative=integer(detail["filled_qty"])
+                        terminal=True
+                elif status in ("pending","open","partial","pending_trigger","triggered"):
+                    cumulative=integer(detail.get("filled_qty",exit_ioc.get("accounted_filled",0)))
+                    remaining=requested-cumulative
+                    if remaining<=0: raise RuntimeError("Invalid active TXX.3 exit IOC remaining quantity")
+                    old=Order(oid,self.instruments[symbol].ident,symbol,side,
+                              dec(exit_ioc.get("price")),remaining,status)
+                    unresolved[oid]=old
+                else:
+                    filled_detail=integer(exit_ioc.get("accounted_filled",0))
+                    remaining=max(1,requested-filled_detail)
+                    old=Order(oid,self.instruments[symbol].ident,symbol,side,
+                              dec(exit_ioc.get("price")),remaining,"pending")
+                    unresolved[oid]=old
+                    cumulative=filled_detail
+            if not 0<=cumulative<=requested:
+                raise RuntimeError("Invalid TXX.3 exit IOC filled quantity")
+            accounted=integer(exit_ioc.get("accounted_filled",0))
+            if cumulative<accounted:
+                raise RuntimeError("TXX.3 exit IOC cumulative fill went backwards")
+            delta=cumulative-accounted
+            if delta:
+                observed=True
+                expected+=delta if side=="buy" else -delta
+            exit_ioc["accounted_filled"]=cumulative
+            exit_ioc["expected_position"]=expected
+            exit_ioc["terminal"]=terminal
+            exit_ioc["status"]=status
+            self.store.set("futures_exit_ioc",exit_ioc)
+            self._futures_exit_ioc=exit_ioc
+        tracking=(observed or bool(unresolved) or self._futures_expected is not None
+                  or (exit_ioc is not None and expected!=reported))
         self._futures_unconfirmed=unresolved
         self._futures_fill_wait={}
         if tracking and expected!=reported:
@@ -458,6 +531,10 @@ class Engine:
         # Exact net match clears the directional reservation, including two
         # opposing fills. Unknown terminal orders remain reserved until read.
         self._futures_expected=expected if tracking and (unresolved or expected!=reported) else None
+        if exit_ioc is not None and not unresolved:
+            exit_ioc["expected_position"]=expected
+            self.store.set("futures_exit_ioc",exit_ioc)
+            self._futures_exit_ioc=exit_ioc
         self._watch_futures_reconciliation(symbol,fresh,reported,observed,lock)
 
     def _watch_futures_reconciliation(self,symbol,fresh,reported,observed,lock):
@@ -694,9 +771,12 @@ class Engine:
             self.guard.record(s,side,price,old.price if old else None)
             self._recovery_notice(ins,f"working reducing {'ASK' if side=='sell' else 'BID'}")
 
-    async def _submit(self,ins,side,price,qty,old=None,seed=False,lock_baseline=None,recovery=False):
+    async def _submit(self,ins,side,price,qty,old=None,seed=False,lock_baseline=None,recovery=False,
+                      exit_maker=False,exit_ioc=False):
         # Final independent price and operator guard before any order mutation.
         if ins.symbol in self.paused_symbols or self.mode not in ("quoting","liquidating") or self.maintenance_stage():
+            return False
+        if exit_maker and exit_ioc:
             return False
         if lock_baseline is not None and (self._futures_unconfirmed or self._futures_expected is not None
                 or self._futures_fill_wait or self.positions.get(ins.symbol)!=lock_baseline
@@ -720,7 +800,37 @@ class Engine:
                     (self.positions[ins.symbol]>0 and b.ask<self._bond_exit_floor(ins)) or
                     any(o.symbol==ins.symbol for o in self.orders) or not self._affordable(ins,side,price,qty)):
                 return False
-        if recovery:
+        if exit_maker or exit_ioc:
+            pos=self.positions.get(ins.symbol)
+            reducing_side="sell" if pos is not None and pos>0 else "buy" if pos is not None and pos<0 else None
+            existing=[o for o in self.orders if o.symbol==ins.symbol]
+            if (not self._futures_exit_only or not self.live or ins.kind!="futures" or
+                    ins.symbol!=self.cfg["futures_symbol"] or reducing_side!=side or pos is None or
+                    self._futures_unconfirmed or self._futures_expected is not None or self._futures_fill_wait or
+                    self.store.lock_ioc(ins.symbol) or self.store.seed_state(ins.symbol)[1] or self.store.uncertain() or
+                    not self._exit_snapshot_fresh(ins)):
+                return False
+            if exit_maker:
+                if (qty!=1 or abs(pos)<1 or self._futures_exit_ioc or
+                        (old is None and existing) or
+                        (old is not None and (old not in existing or old.side!=side or old.qty!=1 or
+                                              old.status not in ("open","partial") or old.id in self._cancel_pending)) or
+                        any(o.id!=(old.id if old else None) for o in existing) or
+                        abs(pos)-sum(o.qty for o in existing if o.side==side and (old is None or o.id!=old.id))<qty or
+                        not self._exit_passive_price_ok(ins,side,price) or
+                        not self._affordable(ins,side,price,qty,old)):
+                    return False
+            else:
+                lo,hi=self.guard.recovery_bounds(ins,side)
+                makers=[o for o in existing if o.side==side and o.qty==1 and o.status in ("open","partial")]
+                expected_price=lo if side=="sell" else hi
+                if (old is not None or qty<=0 or self._futures_exit_ioc or len(existing)!=1 or len(makers)!=1 or
+                        makers[0].id in self._cancel_pending or qty>abs(pos)-1 or price!=expected_price or
+                        not self._exit_passive_price_ok(ins,side,makers[0].price) or
+                        not self._exit_ioc_marketable(ins,side,price) or
+                        not self._affordable(ins,side,price,qty)):
+                    return False
+        elif recovery:
             # Independent exception gate: only one passive reducing contract,
             # with a synchronized excess position and no other active orders.
             if (seed or lock_baseline is not None or qty!=1 or self.guard.active(ins.symbol) or
@@ -741,11 +851,13 @@ class Engine:
                 LOG.warning("Price protection blocked submission %s %s @ %s",ins.symbol,side,price)
                 return False
         if self.live:
-            action="inventory_recovery" if recovery else ("lock_shift" if lock_baseline is not None else ("seed" if seed else ("replace" if old else "create")))
+            action=("futures_exit_ioc" if exit_ioc else "futures_exit_maker" if exit_maker else
+                    "inventory_recovery" if recovery else ("lock_shift" if lock_baseline is not None else
+                    ("seed" if seed else ("replace" if old else "create"))))
             token=self.store.begin(action,ins.symbol,{"old_id":old.id if old else None,"side":side,"price":str(price),"qty":qty})
             # Persist the idempotency token before sending. Unknown outcomes halt instead of replaying.
             try:
-                if seed or lock_baseline is not None:
+                if seed or lock_baseline is not None or exit_ioc:
                     response=await self.api.create(ins,side,price,qty,token,time_in_force="IOC")
                 else:
                     response=await (self.api.replace(old,price,token) if old else self.api.create(ins,side,price,qty,token))
@@ -774,7 +886,12 @@ class Engine:
                 raise RuntimeError("Unexpected mutation acknowledgment; manual reconciliation required")
             oid=str(oid)
             self.store.accepted(token,oid,ins.symbol,side,seed=seed,lock_baseline=lock_baseline,
-                                seed_intent={"base":self.positions.get(ins.symbol,0),"qty":qty,"limit":str(price)} if seed else None)
+                                seed_intent={"base":self.positions.get(ins.symbol,0),"qty":qty,"limit":str(price)} if seed else None,
+                                exit_ioc={"baseline":self.positions[ins.symbol],"expected_position":self.positions[ins.symbol],
+                                          "qty":qty,"side":side,"price":str(price),"attempted":time.time(),
+                                          "accounted_filled":0,"terminal":False} if exit_ioc else None)
+            if exit_ioc:
+                self._futures_exit_ioc=self.store.get("futures_exit_ioc")
             self._recent_ack[oid]=time.time()
             status="pending"
         else:
@@ -788,7 +905,9 @@ class Engine:
         self.cash-=max(extra,ZERO) # don't assume released cash available until snapshot
         self.orders=[o for o in self.orders if not old or o.id!=old.id]
         self.orders.append(Order(oid,ins.ident,ins.symbol,side,price,qty,status))
-        LOG.info("%s %s %s %s @ %s x%d", "LIVE" if self.live else "PAPER", "lock IOC" if lock_baseline is not None else ("seed IOC" if seed else ("replace" if old else "create")), ins.symbol,side,price,qty)
+        label=("TXX.3 exit IOC" if exit_ioc else "TXX.3 exit maker" if exit_maker else
+               "lock IOC" if lock_baseline is not None else "seed IOC" if seed else "replace" if old else "create")
+        LOG.info("%s %s %s %s @ %s x%d", "LIVE" if self.live else "PAPER",label,ins.symbol,side,price,qty)
         return True
 
     async def _cancel(self,o):
@@ -1182,6 +1301,175 @@ class Engine:
         await self._cancel(old)
         return True
 
+    def _exit_snapshot_fresh(self,ins):
+        now=time.monotonic()
+        max_age=max(2,self.cfg["poll_seconds"]*3+2)
+        return (self._metadata_day==day() and
+                0<=now-self.metadata_at<=self.cfg["metadata_seconds"]+max(2,self.cfg["poll_seconds"]*2) and
+                self.snapshot_at and 0<=now-self.snapshot_at<=max_age and
+                self.books.get(ins.symbol) is not None)
+
+    def _exit_passive_price_ok(self,ins,side,price):
+        if not self._exit_snapshot_fresh(ins): return False
+        book=self.books[ins.symbol]
+        if book.bid is not None and book.ask is not None and book.bid>=book.ask: return False
+        lo,hi=self.guard.recovery_bounds(ins,side)
+        if price<=ZERO or not lo<=price<=hi or floor_tick(price,ins.tick)!=price: return False
+        if side=="sell": return book.bid is not None and price>book.bid
+        return book.ask is not None and price<book.ask
+
+    def _exit_maker_price(self,ins,side):
+        book=self.books.get(ins.symbol)
+        if book is None or (book.bid is not None and book.ask is not None and book.bid>=book.ask):
+            return None
+        lo,hi=self.guard.recovery_bounds(ins,side)
+        if side=="sell":
+            if book.bid is None: return None
+            passive_floor=floor_tick(book.bid,ins.tick)+ins.tick
+            price=max(lo,passive_floor)
+            if price>hi: return None
+            return price if self._exit_passive_price_ok(ins,side,price) else None
+        if book.ask is None: return None
+        passive_ceiling=ceil_tick(book.ask,ins.tick)-ins.tick
+        price=min(hi,passive_ceiling)
+        if price<lo: return None
+        return price if self._exit_passive_price_ok(ins,side,price) else None
+
+    def _exit_ioc_marketable(self,ins,side,price):
+        if not self._exit_snapshot_fresh(ins): return False
+        book=self.books[ins.symbol]
+        if book.bid is not None and book.ask is not None and book.bid>=book.ask: return False
+        lo,hi=self.guard.recovery_bounds(ins,side)
+        if side=="sell":
+            return price==lo and book.bid is not None and book.bid>=lo
+        return price==hi and book.ask is not None and book.ask<=hi
+
+    def _exit_notice(self,reason):
+        if self._futures_exit_notice!=reason:
+            self._futures_exit_notice=reason
+            LOG.info("TXX.3 exit-only: %s",reason)
+
+    async def _advance_futures_exit_ioc(self,ins):
+        record=self.store.get("futures_exit_ioc")
+        self._futures_exit_ioc=record
+        if not record: return False
+        oid=str(record.get("oid",""))
+        attempted=float(record.get("attempted",0))
+        age=max(0,time.time()-attempted)
+        active=next((o for o in self.orders if o.id==oid),None)
+        if active is None:
+            active=next((o for o in self._futures_unconfirmed.values() if o.id==oid),None)
+        if active:
+            if age>=5: await self._cancel(active)
+            if age>30: raise RuntimeError("TXX.3 exit IOC still active after 30 seconds")
+            self._exit_notice("bounded IOC pending; waiting for terminal fill confirmation")
+            return True
+        if not record.get("terminal") or any(o.id==oid for o in self._futures_unconfirmed.values()):
+            if age>30: raise RuntimeError("TXX.3 exit IOC terminal status is unknown")
+            self._exit_notice("waiting for exit IOC terminal confirmation")
+            return True
+        expected=integer(record.get("expected_position",record.get("baseline",0)))
+        if (self._futures_expected is not None or self._futures_fill_wait or
+                self.positions.get(ins.symbol)!=expected):
+            self._exit_notice("waiting for position/IOC fill reconciliation")
+            return True
+        filled=integer(record.get("accounted_filled",0))
+        side=str(record.get("side",""))
+        self.store.set("futures_exit_ioc",None)
+        self.store.set("futures_exit_last_ioc",time.time())
+        self._futures_exit_ioc=None
+        self._exit_notice("")
+        LOG.info("TXX.3 exit IOC confirmed · %s %d filled · position %+d",
+                 side,filled,self.positions[ins.symbol])
+        return True
+
+    async def _manage_futures_exit(self,ins):
+        if not self._futures_exit_only: return
+        if not self.live:
+            self._exit_notice("LIVE-only mode; no paper order was sent")
+            return
+        if self._futures_exit_ioc:
+            await self._advance_futures_exit_ioc(ins)
+            return
+        if (self.mode not in ("quoting","liquidating") or self.maintenance_stage() or
+                ins.symbol in self.paused_symbols):
+            self._exit_notice("armed; waiting for TXX.3 quoting to resume")
+            return
+        if not self._exit_snapshot_fresh(ins):
+            self._exit_notice("waiting for fresh reference and order book")
+            return
+        if (self.store.uncertain() or self._futures_unconfirmed or self._futures_expected is not None or
+                self._futures_fill_wait or self.store.lock_ioc(ins.symbol) or self.store.seed_state(ins.symbol)[1]):
+            self._exit_notice("waiting for position/order reconciliation")
+            return
+        if ins.symbol not in self.positions:
+            self._exit_notice("waiting for synchronized position")
+            return
+        position=self.positions[ins.symbol]
+        existing=[o for o in self.orders if o.symbol==ins.symbol]
+        if position==0:
+            if existing:
+                for order in existing: await self._cancel(order)
+                self._exit_notice("flat; cancelling remaining TXX.3 orders before pausing")
+                return
+            if any(self.store.managed().get(oid,(None,None))[0]==ins.symbol for oid in self._recent_ack):
+                self._exit_notice("flat; waiting for accepted-order reconciliation")
+                return
+            self.paused_symbols.add(ins.symbol)
+            self.store.set("paused_symbols",sorted(self.paused_symbols))
+            self.store.set("futures_exit_only",False)
+            self._futures_exit_only=False
+            self.tenure.reset_symbol(ins.symbol)
+            self._exit_notice("position flat; TXX.3 paused to prevent re-entry")
+            self._event("✅ TXX.3 exit complete · flat; market paused to prevent re-entry")
+            return
+
+        side="sell" if position>0 else "buy"
+        if existing:
+            keep=(len(existing)==1 and existing[0].side==side and existing[0].qty==1 and
+                  existing[0].status in ("open","partial") and
+                  self._exit_passive_price_ok(ins,side,existing[0].price))
+            if not keep:
+                for order in existing: await self._cancel(order)
+                self._exit_notice("removing non-reducing or out-of-collar orders before exit")
+                return
+            maker=existing[0]
+            if maker.id in self._cancel_pending:
+                await self._cancel(maker)
+                self._exit_notice("waiting for reducing quote confirmation")
+                return
+        else:
+            price=self._exit_maker_price(ins,side)
+            if price is None:
+                self._exit_notice("no safe passive reducing quote inside the recovery collar")
+                return
+            if not self._affordable(ins,side,price,1):
+                self._exit_notice("reducing quote blocked by cash or exposure guard")
+                return
+            if await self._submit(ins,side,price,1,exit_maker=True):
+                self._exit_notice(f"placing one reducing {'ASK' if side=='sell' else 'BID'}; no excess IOC until confirmed")
+            return
+
+        if maker.status not in ("open","partial"):
+            self._exit_notice("waiting for the reducing quote to become active")
+            return
+        excess=abs(position)-1
+        if excess<=0:
+            self._exit_notice(f"keeping one reducing {'ASK' if side=='sell' else 'BID'}; no excess to IOC")
+            return
+        if time.time()-float(self.store.get("futures_exit_last_ioc",0))<5:
+            self._exit_notice("keeping one reducing quote; IOC retry cooldown")
+            return
+        lo,hi=self.guard.recovery_bounds(ins,side)
+        limit=lo if side=="sell" else hi
+        if not self._exit_ioc_marketable(ins,side,limit):
+            self._exit_notice("keeping one reducing quote; no executable opposing liquidity inside the recovery collar")
+            return
+        if await self._submit(ins,side,limit,excess,exit_ioc=True):
+            self._exit_notice(f"one reducing quote retained; bounded IOC sent for {excess} excess")
+        else:
+            self._exit_notice("bounded IOC blocked by a changed book, position, or risk check")
+
     async def _quotes(self):
         if self.live and self.store.uncertain():
             raise RuntimeError("Unresolved create/replace journal; run reconcile after checking exchange")
@@ -1193,9 +1481,21 @@ class Engine:
                 blocked.add(ins.symbol)
                 # Reconcile already accepted IOCs; do not create new ones.
                 if self.store.lock_ioc(ins.symbol): await self._advance_lock(ins)
+                if ins.symbol==self.cfg["futures_symbol"] and self.store.get("futures_exit_ioc"):
+                    await self._advance_futures_exit_ioc(ins)
                 if self.store.seed_state(ins.symbol)[1]: await self._seed_bond(ins)
                 for o in [o for o in self.orders if o.symbol==ins.symbol]:
                     if o.status in ("open","partial"): await self._cancel(o)
+                continue
+            if ins.symbol==self.cfg["futures_symbol"] and self.store.get("futures_exit_ioc"):
+                blocked.add(ins.symbol)
+                self._lock_intent.pop(ins.symbol,None)
+                await self._advance_futures_exit_ioc(ins)
+                continue
+            if self._futures_exit_only and ins.symbol==self.cfg["futures_symbol"]:
+                blocked.add(ins.symbol)
+                self._lock_intent.pop(ins.symbol,None)
+                await self._manage_futures_exit(ins)
                 continue
             if self._recovery_required(ins):
                 blocked.add(ins.symbol)
@@ -1364,6 +1664,61 @@ class Engine:
     def _selected(self,symbol):
         return symbol in self.instruments or symbol==self.cfg["futures_symbol"] or symbol in self.cfg.get("bond_symbols",[])
 
+    async def exit_futures_inventory(self):
+        """Arm TXX.3 exit-only mode after an explicit owner command."""
+        symbol=self.cfg["futures_symbol"]
+        if not self.live:
+            return "TXX.3 exit-only is available in LIVE mode only; no orders were changed."
+        if symbol not in self.instruments:
+            return "TXX.3 is not active in the current instrument snapshot."
+        if self.mode!="quoting":
+            return "Start normal quoting first, then run /exit_txx3."
+        if self.maintenance_stage() or self.maintenance_active:
+            return "TXX.3 exit-only cannot start during market maintenance."
+        async with self.lock:
+            if self._futures_exit_only:
+                return "TXX.3 exit-only is already active. Use /cancel_txx3_exit to stop it."
+            if self.store.uncertain():
+                return "Blocked by an unresolved order write; inspect TSE before arming exit-only."
+            if (self.store.lock_ioc(symbol) or self.store.seed_state(symbol)[1] or
+                    self.store.get("futures_exit_ioc") or symbol in self._lock_intent):
+                return "Blocked while another TXX.3 IOC or lock-shift is being reconciled."
+            await self._snapshot()
+            self.snapshot_at=time.monotonic()
+            if (self.store.uncertain() or self._futures_unconfirmed or self._futures_expected is not None or
+                    self._futures_fill_wait or symbol not in self.positions):
+                return "Blocked until TXX.3 position and orders are synchronized."
+            self.store.set("futures_exit_only",True)
+            self._futures_exit_only=True
+            self._lock_intent.pop(symbol,None)
+            self._event("🔄 TXX.3 exit-only enabled · keep one reducing limit; bounded IOC for excess")
+            await self._manage_futures_exit(self.instruments[symbol])
+            position=self.positions.get(symbol,0)
+            if not self._futures_exit_only:
+                return "TXX.3 is already flat; it has been paused to prevent re-entry."
+            side="ASK" if position>0 else "BID" if position<0 else "reducing quote"
+            return (f"TXX.3 exit-only active · position {position:+d} · keep one reducing {side}; "
+                    f"bounded IOC only for inventory beyond one · {self._futures_exit_notice or 'waiting for next cycle'}")
+
+    async def cancel_futures_exit(self):
+        """Disarm exit-only mode and leave TXX.3 paused until explicitly resumed."""
+        symbol=self.cfg["futures_symbol"]
+        if not self._futures_exit_only:
+            return "TXX.3 exit-only is not active."
+        if self.store.get("futures_exit_ioc"):
+            return "A bounded TXX.3 IOC is still being reconciled; wait for it to finish before cancelling exit-only."
+        self._futures_exit_only=False
+        self.store.set("futures_exit_only",False)
+        self.paused_symbols.add(symbol)
+        self.store.set("paused_symbols",sorted(self.paused_symbols))
+        async with self.lock:
+            self._lock_intent.pop(symbol,None)
+            self.tenure.reset_symbol(symbol)
+            result=await self.cancel_all(symbol)
+            self._exit_notice("exit-only disabled; TXX.3 paused")
+            return (f"TXX.3 exit-only disabled and market paused · {result} "
+                    "Use /resume TXX.3 to return to ordinary guarded quoting.")
+
     async def pause_symbol(self,symbol):
         s=symbol.strip().upper()
         if not self._selected(s): return "Unknown or unselected instrument."
@@ -1387,6 +1742,8 @@ class Engine:
             if s not in self.paused_symbols: return f"{s} is not individually paused."
             if self.maintenance_stage() or self.maintenance_active:
                 return "Market maintenance; resume the instrument after reopening."
+            if s==self.cfg["futures_symbol"] and self.store.get("futures_exit_ioc"):
+                return "TXX.3 exit IOC is still being reconciled; resume after its terminal status and position are confirmed."
             if self.live and self.store.uncertain():
                 return "Blocked by unresolved write journal; inspect exchange before resuming."
             result=await self.cancel_all(s)
@@ -1500,6 +1857,8 @@ class Engine:
                 f"Lock shifts: {self.store.action_count('lock_shift',self.cfg['futures_symbol'],'both')[0]}/{self.cfg.get('lock_shift_daily_limit',21)} today ET ({'enabled' if self.cfg.get('lock_shift_enabled',False) else 'disabled'})\n"
                 f"Futures inventory: {self._inventory_report()}\n"
                 f"Inventory recovery: {self._recovery_notices.get(self.cfg['futures_symbol'],'inactive')}\n"
+                f"TXX.3 exit-only: {'active' if self._futures_exit_only else 'inactive'}"
+                f"{(' · '+self._futures_exit_notice) if self._futures_exit_notice else ''}\n"
                 f"Paused markets: {', '.join(sorted(self.paused_symbols)) or 'none'}\n"
                 f"Chase cooldowns: {self._cooldown_report()}\n"
                 f"Maintenance: {('paused; resume '+self.resume_mode+'; '+self.maintenance_notice) if self.maintenance_active else 'inactive'}\n"
@@ -1602,7 +1961,15 @@ class Engine:
                 lines.append(f"Eligible band R${effective_lo:.2f}–{effective_hi:.2f}")
             if ins.kind=="futures":
                 lines.append("Inventory "+self._inventory_report())
-                if self._recovery_required(ins):
+                if self._futures_exit_only and sym==self.cfg["futures_symbol"]:
+                    position=self.positions.get(sym,0)
+                    exit_side="sell" if position>0 else "buy" if position<0 else None
+                    side="ASK" if exit_side=="sell" else "BID" if exit_side=="buy" else "none"
+                    band=self.guard.recovery_bounds(ins,exit_side) if exit_side else None
+                    collar=f" · recovery collar R${band[0]:.2f}–{band[1]:.2f}" if band else ""
+                    lines.append(f"Exit-only · keep one reducing {side}; bounded IOC for excess{collar} · "
+                                 f"{self._futures_exit_notice or 'waiting for next cycle'}")
+                elif self._recovery_required(ins):
                     side=self._recovery_side(ins)
                     band=self.guard.recovery_bounds(ins,side) if side else None
                     lines.append("Recovery "+(f"{'ASK' if side=='sell' else 'BID'} only to ±{self._recovery_target()} · R${band[0]:.2f}–{band[1]:.2f}" if band else "waiting for synchronized position")
@@ -1783,3 +2150,4 @@ class Engine:
     def bounty_report(self):
         sample="\n".join(f"{s} {side}: {secs/60:.1f} min" for s,side,secs in self.store.today()) or "None yet"
         return "Observed best-price time today (not official FIFO tenure):\n"+sample
+
