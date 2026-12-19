@@ -57,6 +57,8 @@ def make_client(engine):
     register("stop","Pause and cancel only bot-managed orders.",engine.stop)
     register("emergency","Pause immediately and verify managed order cancellations.",engine.stop)
     register("liquidate","Pause quoting and place passive inventory-reducing limits.",lambda:engine.start(liquidate=True))
+    register("exit_txx3","Keep one reducing TXX.3 limit and send bounded IOC for excess inventory.",engine.exit_futures_inventory)
+    register("cancel_txx3_exit","Disable TXX.3 exit-only and pause that market.",engine.cancel_futures_exit)
     register("status","Show current mode and latest data health.",engine.status)
     register("risk","Show worst-side unleveraged notional exposure.",engine.risk_report)
     register("positions","Show current selected-instrument positions.",engine.position_report)
@@ -126,3 +128,4 @@ def make_client(engine):
         except Exception as e:
             LOG.error("Discord command sync failed: %s",type(e).__name__)
     return client
+
