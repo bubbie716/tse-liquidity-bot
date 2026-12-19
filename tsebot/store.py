@@ -43,7 +43,7 @@ class Store:
         with self.db:
             self.db.execute("INSERT INTO operations VALUES(?,?,?,?,?,?)",(token,action,symbol,json.dumps(detail),"pending",time.time()))
         return token
-    def accepted(self, token, oid=None, symbol=None, side=None, seed=False, lock_baseline=None, seed_intent=None):
+    def accepted(self, token, oid=None, symbol=None, side=None, seed=False, lock_baseline=None, seed_intent=None, exit_ioc=None):
         with self.db:
             if oid:
                 self.db.execute("INSERT OR REPLACE INTO managed VALUES(?,?,?)",(oid,symbol,side))
@@ -55,6 +55,9 @@ class Store:
                     self.db.execute("INSERT OR REPLACE INTO kv VALUES (?,?)",(f"bond_seed_intent:{symbol}",json.dumps({**seed_intent,"oid":oid})))
             if lock_baseline is not None and oid:
                 self.db.execute("INSERT OR REPLACE INTO lock_ioc VALUES(?,?,?,?)",(symbol,oid,lock_baseline,time.time()))
+            if exit_ioc is not None and oid:
+                self.db.execute("INSERT OR REPLACE INTO kv VALUES (?,?)",
+                                ("futures_exit_ioc",json.dumps({**exit_ioc,"oid":oid})))
             self.db.execute("UPDATE operations SET state='accepted' WHERE token=?",(token,))
     def rejected(self, token):
         with self.db:
@@ -176,3 +179,4 @@ class Store:
 
     def is_lock_order(self,oid):
         return bool(self.db.execute("SELECT 1 FROM lock_ioc WHERE oid=?",(oid,)).fetchone())
+
