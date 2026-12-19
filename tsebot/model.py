@@ -146,6 +146,10 @@ def target(ins, book, side, existing, collar, bounds=None):
         if bid is not None:
             price = max(price, floor_tick(bid, tick) + tick)
         price = max(price, lower)
+        # When the displayed offer is above our eligible band, quote at the
+        # band's upper edge if it remains strictly above the best bid. This
+        # can earn ask-side tenure without chasing the remote offer or crossing.
+        price = min(price, upper)
         if ask is not None and price > ask:
             return None
     return price if valid(price) else None

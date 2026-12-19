@@ -68,7 +68,7 @@ def load_config(path):
     cfg.setdefault("inventory_recovery_target",min(2,max(0,cfg["futures_position_limit"]-1)))
     if type(cfg["inventory_recovery_target"]) is not int or not 0<=cfg["inventory_recovery_target"]<cfg["futures_position_limit"]:
         raise ValueError("inventory_recovery_target must be a nonnegative integer below futures_position_limit")
-    for k in ("tenure_repost_enabled","lock_shift_enabled","adaptive_price_enabled","adaptive_futures_one_sided_enabled","inventory_recovery_enabled","adaptive_release_legacy_tsegs_anchor","bond_seed_guard_enabled"):
+    for k in ("tenure_repost_enabled","lock_shift_enabled","adaptive_price_enabled","adaptive_futures_one_sided_enabled","adaptive_futures_reference_only_enabled","inventory_recovery_enabled","adaptive_release_legacy_tsegs_anchor","bond_seed_guard_enabled"):
         if not isinstance(cfg[k],bool): raise ValueError(f"{k} must be boolean")
     for key,lo,hi in (("tenure_poll_seconds",2,30),("tenure_stall_seconds",10,300),
                       ("tenure_max_age_seconds",5,120),("repost_cooldown_seconds",10,3600),
@@ -96,7 +96,7 @@ def load_config(path):
         if not isinstance(mapping,dict) or any(k not in allowed or not 0<dec(v)<=dec("0.1") for k,v in mapping.items()):
             raise ValueError(f"Invalid {key}: use selected symbols and collars >0 and <=0.1")
     for key,max_value in (("inventory_recovery_adverse_collar","0.025"),("inventory_recovery_favorable_collar","0.10"),
-                          ("adaptive_step_limit","0.10"),("adaptive_futures_max_drift","0.50"),
+                          ("adaptive_step_limit","0.10"),("adaptive_futures_reference_only_step_limit","0.10"),("adaptive_futures_max_drift","0.50"),
                           ("adaptive_bond_max_drift","0.25"),("adaptive_stability","0.025"),
                           ("adaptive_max_spread","0.05"),("adaptive_reference_agreement","0.05")):
         if not 0<dec(cfg[key])<=dec(max_value):

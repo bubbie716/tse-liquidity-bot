@@ -23,6 +23,8 @@ RECOVERY_DEFAULTS={
 ADAPTIVE_DEFAULTS={
     "adaptive_price_enabled": True,
     "adaptive_futures_one_sided_enabled": True,
+    "adaptive_futures_reference_only_enabled": True,
+    "adaptive_futures_reference_only_step_limit": "0.10",
     "adaptive_confirm_seconds": 120,
     "adaptive_step_limit": "0.05",
     "adaptive_futures_max_drift": "0.25",
@@ -152,7 +154,9 @@ class PriceGuard:
         ext=self.external_mid(book,own)
         evidence="two-sided"
         agreement=dec(self.option("adaptive_reference_agreement"))
-        if ins.kind=="futures" and ins.symbol=="TXX.3":
+        is_txx=(ins.kind=="futures" and ins.symbol=="TXX.3" and
+                ins.symbol==self.cfg["futures_symbol"])
+        if is_txx:
             agreement=max(agreement,D("0.015"))  # two-sided only; one-sided cap below remains 1%
         wait=self.option("adaptive_confirm_seconds")
         if ext is None:
@@ -176,6 +180,24 @@ class PriceGuard:
             wait=max(wait,120)
         else:
             mid,spread=ext
+            book_disagrees=abs(mid/ins.ref-1)>agreement
+            spread_too_wide=spread>dec(self.option("adaptive_max_spread"))
+            if (is_txx and self.option("adaptive_futures_reference_only_enabled") and
+                    ref_outside and not own and (spread_too_wide or book_disagrees)):
+                # A dysfunctional two-sided book must not strand TXX.3 on an
+                # obsolete anchor. Use only fresh, sustained TSE reference
+                # metadata as evidence; the book does not set the new anchor.
+                # Keep the same 120s/3-read confirmation and tighter stability
+                # bound used by the one-sided recovery path.
+                evidence="reference-only"
+                mid=ins.ref
+                spread=0
+                drift=min(drift,D("0.005"))
+                wait=max(wait,120)
+            elif spread_too_wide:
+                return block("external spread too wide")
+            elif book_disagrees:
+                return block("reference and external book disagree")
         if not ref_outside and not ((mid>upper and ins.ref>anchor) or (mid<lower and ins.ref<anchor)):
             return block("reference within band")
         if spread>dec(self.option("adaptive_max_spread")):
@@ -200,6 +222,8 @@ class PriceGuard:
             self._reasons[ins.symbol]=f"{prefix}confirming {min(int(elapsed),wait)}/{wait}s · {min(candidate.reads,3)}/3 reference reads"
             return None
         step=dec(self.option("adaptive_step_limit"))
+        if evidence=="reference-only":
+            step=dec(self.option("adaptive_futures_reference_only_step_limit"))
         # Use the confirmed reference, but bound each adjustment and total
         # displacement from the day's original anchor. Both collars still apply.
         chosen=max(anchor*(1-step),min(anchor*(1+step),ins.ref))
