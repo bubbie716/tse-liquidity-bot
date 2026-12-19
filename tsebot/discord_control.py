@@ -79,7 +79,7 @@ def make_client(engine):
         await invoke(i,engine.reconcile_txx3,position,reviewed_order_history)
     tree.add_command(app_commands.Command(
         name="reconcile_txx3",
-        description="Manually reconcile TXX.3 after reviewing its TSE position and order history.",
+        description="Manually reconcile TXX.3 after review; exit recovery may keep one reducing limit.",
         callback=reconcile_txx3),guild=guild)
 
     flush_lock=asyncio.Lock()
