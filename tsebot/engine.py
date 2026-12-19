@@ -1915,7 +1915,7 @@ class Engine:
                f"Max anchor drift: futures {pct(self.guard.option('adaptive_futures_max_drift'))} · bonds {pct(self.guard.option('adaptive_bond_max_drift'))} · manual overrides pinned",
                f"Evidence: drift ≤{pct(self.guard.option('adaptive_stability'))} · spread ≤{pct(self.guard.option('adaptive_max_spread'))} · reference agreement ≤{pct(self.guard.option('adaptive_reference_agreement'))}",
                f"One-sided futures confirmation {flag('adaptive_futures_one_sided_enabled',True)} · no own orders · ≥120s / 3 reads · reference agreement ≤1%",
-               f"TXX reference-only recovery {flag('adaptive_futures_reference_only_enabled',True)} · wide/disagreeing book only · no own orders · ≥120s / 3 reads · {pct(self.guard.option('adaptive_futures_reference_only_step_limit'))} max step",
+               f"TXX reference-only recovery {flag('adaptive_futures_reference_only_enabled',True)} · wide + disagreeing book only · no own orders · ≥120s / 3 reads · {pct(self.guard.option('adaptive_futures_reference_only_step_limit'))} max step",
                f"Chase guard: {c.get('chase_move_limit',4)} aggressive moves / {c.get('chase_window_seconds',20)}s · {c.get('chase_cooldown_seconds',60)}s cooldown",
                f"Bond seed {flag('auto_seed_bonds',True)} · target {c.get('bond_seed_target',3)} · one capped IOC / {c.get('bond_seed_cooldown_seconds',60)}s · acquisition collar ±{pct(c['price_collar'])}",
                f"Bond churn guard {flag('bond_seed_guard_enabled',True)} · seed cost less 0.25% ASK floor (before fees) · rapid sale {c.get('bond_seed_churn_window_seconds',180)}s → {c.get('bond_seed_churn_cooldown_seconds',300)}s seed cooldown"]

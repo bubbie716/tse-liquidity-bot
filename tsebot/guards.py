@@ -183,7 +183,7 @@ class PriceGuard:
             book_disagrees=abs(mid/ins.ref-1)>agreement
             spread_too_wide=spread>dec(self.option("adaptive_max_spread"))
             if (is_txx and self.option("adaptive_futures_reference_only_enabled") and
-                    ref_outside and not own and (spread_too_wide or book_disagrees)):
+                    ref_outside and not own and spread_too_wide and book_disagrees):
                 # A dysfunctional two-sided book must not strand TXX.3 on an
                 # obsolete anchor. Use only fresh, sustained TSE reference
                 # metadata as evidence; the book does not set the new anchor.
