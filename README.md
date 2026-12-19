@@ -8,6 +8,7 @@ A Python 3.11+ bot for the **in-game DemocracyCraft TSE**, using TXX.3 and activ
 - Quote one unit per side. Improve the best external price by one tick when possible without crossing. At a one-tick spread, ordinarily join the best price. The optional, bounded TXX.3 lock-shift module can deliberately execute one IOC after a failed credit-recovery test; see TENURE-UPGRADE.md. Preserve a unique best quote; improve a tied quote only when there is a free tick. Actual FIFO priority is determined by TSE.
 - No naked bond sell orders: by default seed one unit from the current ask with a capped IOC limit order and a 60-second cooldown; if no suitable ask exists, buy passively. Offer owned units for sale. Futures can quote both directions by default; cap **full contract notional**, not the 10% initial margin. No intentional borrowing.
 - At most one managed order per side per instrument. Atomic price modification uses `expected_remaining_qty` and a fresh idempotency key, retaining the remaining quantity. Normal passive price controls do not intentionally cross the displayed book or another bot quote. Bond acquisition and enabled lock-shifts are bounded IOC exceptions.
+- Manual `/exit_txx3` switches TXX.3 to persistent exit-only mode: retain one passive reducing limit for tenure, use a collar-bounded marketable IOC only for inventory beyond that one, and never open new TXX.3 exposure. It is opt-in and does not run on deployment. When flat, TXX.3 pauses to prevent re-entry. `/cancel_txx3_exit` disables the mode and pauses TXX.3; `/resume TXX.3` returns it to ordinary guarded quoting.
 - Prioritize sides by historical 14-calendar-day bounty payout averages, with missing days treated as zero. This is historical, not a forecast. All affordable eligible sides are attempted. The payout history does not necessarily cover every day if the public API's 500-record limit truncates it.
 - The new template targets **0.5 seconds**; existing production config is preserved by deployment. Books are fetched concurrently; order and inventory reconciliation, server latency, writes and backoff may make actual updates slower. Live credited standings refresh independently every 5 seconds by default; historical payouts refresh every 5 minutes.
 - **Daily maintenance:** cancel managed quotes beginning 12:59 AM Eastern, pause new exchange polling and order submissions from 1:00 to 2:00 AM Eastern, then verify cancellation, balances and positions before restoring the previous running mode. A manual /stop prevents scheduled auto-resume. Startup during maintenance defers authenticated checks until reopening. Uses America/New_York (EST/EDT); the time zone and schedule are configurable. In-flight requests may still time out if maintenance begins during a slow request.
@@ -75,6 +76,8 @@ Commands:
 | /opportunities | Rank historical side payouts |
 | /config | Read active startup settings; edit config.json then restart |
 | /liquidate | Cancel quotes and work passive inventory-reducing limits; not guaranteed to fill |
+| /exit_txx3 | Keep one reducing TXX.3 limit and use bounded IOC only for excess inventory |
+| /cancel_txx3_exit | Disable exit-only and pause TXX.3; resume it explicitly to quote normally |
 
 ## 4. Authenticate without trading
 
@@ -165,3 +168,4 @@ See [INVENTORY-RECOVERY.md](INVENTORY-RECOVERY.md) for the automatic one-contrac
 ## Bond buffer & hysteresis update
 
 See [BOND-BUFFER.md](BOND-BUFFER.md) for cap-triggered futures recovery to ±2, three-unit bond acquisition targets and the acquisition-price/rapid-turnover detectors. This supersedes the earlier one-unit seed target and recovery-at-excess-only behavior.
+
