@@ -69,9 +69,12 @@ class Store:
             self.db.execute("DELETE FROM unseen WHERE id=?",(oid,))
     def uncertain(self):
         return list(self.db.execute("SELECT token,action,symbol,detail FROM operations WHERE state='pending'"))
-    def acknowledge(self):
+    def acknowledge(self, symbol=None):
         with self.db:
-            self.db.execute("UPDATE operations SET state='manually_reviewed' WHERE state='pending'")
+            if symbol is None:
+                self.db.execute("UPDATE operations SET state='manually_reviewed' WHERE state='pending'")
+            else:
+                self.db.execute("UPDATE operations SET state='manually_reviewed' WHERE state='pending' AND symbol=?",(symbol,))
     def add_tenure(self, date, symbol, side, seconds):
         with self.db:
             self.db.execute("INSERT INTO tenure VALUES (?,?,?,?) ON CONFLICT(day,symbol,side) DO UPDATE SET seconds=seconds+excluded.seconds",

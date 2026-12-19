@@ -1613,6 +1613,87 @@ class Engine:
             self.failures=0
             self.last_error=""
 
+    async def reconcile_txx3(self, confirmed_position, reviewed_order_history):
+        """Manually clear TXX-only ambiguity after owner review and stable exchange reads."""
+        symbol=self.cfg["futures_symbol"]
+        if not self.live:
+            return "TXX.3 manual reconciliation is available only in LIVE mode."
+        if not reviewed_order_history:
+            return "Not reconciled. Review TSE's TXX.3 position and order history, then confirm the prompt."
+        try:
+            confirmed_position=int(confirmed_position)
+        except (TypeError,ValueError):
+            return "Position must be the exact signed TXX.3 net position shown by TSE."
+        async with self.lock:
+            if symbol not in self.instruments:
+                return "TXX.3 is not available in the current instrument snapshot."
+            if self.store.lock_ioc(symbol) or self.store.get("futures_exit_ioc"):
+                return "A dedicated TXX.3 IOC is still being tracked; let its fill reconciliation finish first."
+
+            ins=self.instruments[symbol]
+            active_status={"pending","open","partial","pending_trigger","triggered"}
+            snapshots=[]
+            for attempt in range(3):
+                raw,positions=await asyncio.gather(self.api.orders_raw(),self.api.positions(self.instruments))
+                txx_orders=[r for r in raw if str(r.get("futures_id",""))==ins.ident or
+                            str(r.get("symbol",""))==symbol]
+                if txx_orders:
+                    return (f"Not reconciled: TSE still reports {len(txx_orders)} active TXX.3 order(s). "
+                            "Review or cancel those orders first.")
+                if symbol not in positions:
+                    return "Not reconciled: TSE did not return a TXX.3 position."
+                snapshots.append(positions[symbol])
+                if attempt<2:
+                    await asyncio.sleep(1)
+            if len(set(snapshots))!=1:
+                return f"Not reconciled: TXX.3 position changed during checks ({', '.join(f'{p:+d}' for p in snapshots)}). Retry after it settles."
+            actual=snapshots[-1]
+            if actual!=confirmed_position:
+                return f"Not reconciled: TSE reports {actual:+d}, but you entered {confirmed_position:+d}. Retry with the current TSE position."
+
+            managed=self.store.managed()
+            known_ids=set(self._futures_unconfirmed)
+            known_ids.update(oid for oid in self._recent_ack if managed.get(oid,(None,None))[0]==symbol)
+            known_ids.update(oid for oid in self.store.unseen() if managed.get(oid,(None,None))[0]==symbol)
+            for oid in sorted(known_ids):
+                try:
+                    detail=await self.api.order(oid)
+                except APIError as exc:
+                    if exc.status==404:
+                        continue # owner confirmation plus three empty/stable reads covers an unindexed terminal order
+                    raise
+                status=str(detail.get("status","")).lower()
+                if status in active_status:
+                    return f"Not reconciled: TSE still reports a tracked TXX.3 order as {status}. Wait for it to finish, then retry."
+
+            pending=[row for row in self.store.uncertain() if row[2]==symbol]
+            self.store.acknowledge(symbol)
+            for oid in known_ids:
+                self.store.seen(oid)
+                self._recent_ack.pop(oid,None)
+            self._futures_unconfirmed={}
+            self._futures_fill_wait={}
+            self._futures_expected=None
+            self._futures_reconcile_probe=None
+            self.positions[symbol]=actual
+            self.orders=[o for o in self.orders if o.symbol!=symbol]
+            self._cancel_pending={oid:ts for oid,ts in self._cancel_pending.items()
+                                  if managed.get(oid,(None,None))[0]!=symbol}
+            LOG.warning("Owner manually reconciled %s at %+d after three stable position reads; %d TXX journal item(s), %d order reference(s)",
+                        symbol,actual,len(pending),len(known_ids))
+            self._event(f"✅ {symbol} manually reconciled · position {actual:+d} · no active TXX.3 orders")
+            other_pending=self.store.uncertain()
+            if self.mode in ("quoting","liquidating") and not other_pending:
+                if symbol in self.paused_symbols:
+                    return f"TXX.3 reconciled at {actual:+d}; no active TXX.3 orders. TXX.3 remains individually paused; use /resume for TXX.3."
+                if self.maintenance_stage():
+                    return f"TXX.3 reconciled at {actual:+d}; no active TXX.3 orders. Trading will resume after market maintenance."
+                return f"TXX.3 reconciled at {actual:+d}; no active TXX.3 orders across three stable reads. Normal price and inventory guards still apply on the next cycle."
+            if other_pending:
+                return (f"TXX.3 reconciled at {actual:+d}; no active TXX.3 orders. "
+                        f"The bot still has {len(other_pending)} unresolved write(s) elsewhere, so quoting remains globally blocked.")
+            return f"TXX.3 reconciled at {actual:+d}; no active TXX.3 orders. Bot is paused; run /start when you want quoting resumed."
+
     async def cancel_all(self,symbol=None):
         if not self.live:
             p=self._paper_read()

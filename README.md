@@ -64,6 +64,7 @@ Commands:
 | /start | Start quoting in the process's configured mode |
 | /stop | Pause; cancel bot-managed orders, then check they are gone |
 | /emergency | Same immediate pause/cancel verification as /stop |
+| /reconcile_txx3 | Manually clear TXX.3-only ambiguity after checking TSE order history; enter the exact signed position and confirm review. Requires three stable position reads and no active TXX.3 orders; other markets are untouched. |
 | /status | Mode, cash, last update, errors |
 | /orders | Working orders |
 | /book | Cached market/own quotes, aggregate rival depth, official-credit observations |

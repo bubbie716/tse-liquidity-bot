@@ -75,6 +75,13 @@ def make_client(engine):
     register_market("pause","Pause and cancel managed orders for one instrument.",engine.pause_symbol)
     register_market("resume","Resume one paused instrument; price guards still apply.",engine.resume_symbol)
 
+    async def reconcile_txx3(i:discord.Interaction, position:int, reviewed_order_history:bool):
+        await invoke(i,engine.reconcile_txx3,position,reviewed_order_history)
+    tree.add_command(app_commands.Command(
+        name="reconcile_txx3",
+        description="Manually reconcile TXX.3 after reviewing its TSE position and order history.",
+        callback=reconcile_txx3),guild=guild)
+
     flush_lock=asyncio.Lock()
 
     async def flush_logs():
