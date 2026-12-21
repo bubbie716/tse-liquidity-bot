@@ -12,6 +12,8 @@ from tsebot.engine import Engine
 
 CFG=json.loads((Path(__file__).resolve().parents[1]/"config.json").read_text())
 CFG["auto_seed_bonds"]=False
+# Most legacy engine tests exercise behavior at the former cap explicitly.
+CFG["futures_position_limit"]=5
 I=Instrument("TXX.3","futures","fut",D(".01"),D("100"),D("1"),D(".1"))
 B=Instrument("BOND","bond","bond",D(".01"),D("100"),accrued=D("2"))
 def book(bid,ask,bq=1,aq=1):

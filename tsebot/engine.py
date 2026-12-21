@@ -1129,7 +1129,7 @@ class Engine:
         cap=min(self.cfg.get("lock_shift_max_position",5),self.cfg.get("futures_position_limit",20))
         # Leave one slot below the actual inventory cap for passive quoting.
         # Still respect a separately configured, tighter lock-shift cap.
-        headroom=min(cap,self.cfg.get("futures_position_limit",20)-1)
+        headroom=min(cap-1,self.cfg.get("futures_position_limit",20)-1)
         return abs(next_pos)<=headroom or abs(next_pos)<abs(position)
 
     def _credit_fresh(self,key):
