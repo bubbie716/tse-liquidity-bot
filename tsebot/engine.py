@@ -13,7 +13,7 @@ from .model import D, ZERO, dec, integer, rows, Order, Book, target, cash_cost, 
 from .store import day
 from .api import APIError
 from .live_logs import fill_line, live_log_loop
-from .terminal_mirror import clean
+from .terminal_mirror import clean, OWNER_PING_PREFIX
 from .tenure import TenureMonitor, top_depth, credits
 from .guards import PriceGuard
 
@@ -55,6 +55,8 @@ class Engine:
         self._futures_expected=None
         self._futures_unconfirmed={}
         self._futures_reconcile_probe=None
+        self._txx_reconcile_since=None
+        self._txx_reconcile_alerted=False
         self._futures_exit_only=bool(self.store.get("futures_exit_only",False))
         self._futures_exit_ioc=self.store.get("futures_exit_ioc")
         self._futures_exit_notice=""
@@ -342,6 +344,10 @@ class Engine:
             for r in raw:
                 oid=str(r["order_id"])
                 if oid not in managed:
+                    ident=r.get("futures_id") or r.get("bond_id")
+                    unmanaged_ins=by_id.get(str(ident))
+                    if unmanaged_ins and unmanaged_ins.symbol==self.cfg["futures_symbol"]:
+                        raise RuntimeError(f"Unmanaged active TXX.3 order {oid}; manual order reconciliation required")
                     raise RuntimeError(f"Unmanaged active order {oid}; use a dedicated account or manually clear it")
                 ident=r.get("futures_id") or r.get("bond_id")
                 ins=by_id.get(str(ident))
@@ -1799,6 +1805,85 @@ class Engine:
     def _event(self, message):
         self.store.event(("[PAPER] " if not self.live else "")+message)
 
+    def _queue_txx_reconciliation_alert(self,detail):
+        if self._txx_reconcile_alerted:
+            return
+        message=(f"⚠️ **TXX.3 reconciliation needs attention** · {clean(detail)[:650]}. "
+                 "Check TSE position and order history before retrying /reconcile_txx3.")
+        self.store.event(OWNER_PING_PREFIX+message,f"txx-reconciliation:{uuid4()}")
+        self._txx_reconcile_alerted=True
+
+    def _refresh_txx_reconciliation_alert(self,error=None):
+        """Ping the owner once when a TXX.3 reconciliation block lasts 30s."""
+        symbol=self.cfg["futures_symbol"]
+        issues=[]
+        exit_ioc=self.store.get("futures_exit_ioc")
+        if exit_ioc is not None:
+            if isinstance(exit_ioc,dict):
+                oid=str(exit_ioc.get("oid") or "unknown IOC")
+                expected=exit_ioc.get("expected_position",exit_ioc.get("baseline"))
+                reported=self.positions.get(symbol)
+                if expected is not None and reported is not None:
+                    try:
+                        expected=integer(expected)
+                    except (TypeError,ValueError):
+                        issues.append(f"exit IOC {oid} has an invalid saved position")
+                    else:
+                        if expected!=reported:
+                            issues.append(f"exit IOC {oid} position differs: expected {expected:+d}, TSE reports {reported:+d}")
+                if not exit_ioc.get("terminal"):
+                    issues.append(f"exit IOC {oid} has no terminal exchange confirmation")
+                elif not any(x.startswith(f"exit IOC {oid} position differs") for x in issues):
+                    issues.append(f"exit IOC {oid} is still awaiting final cleanup")
+            else:
+                issues.append("saved exit IOC state is invalid")
+
+        lock=self.store.lock_ioc(symbol)
+        if lock:
+            issues.append(f"lock-shift IOC {lock[0]} is still awaiting fill/position confirmation")
+        for oid,order in self._futures_unconfirmed.items():
+            if not exit_ioc or oid!=str(exit_ioc.get("oid","")):
+                issues.append(f"{order.side.upper()} limit order {oid} has no confirmed terminal fill state")
+        expected=self._futures_expected
+        reported=self.positions.get(symbol)
+        if expected is not None and reported is not None and expected!=reported:
+            issues.append(f"position is unresolved: expected {expected:+d}, TSE reports {reported:+d}")
+        for (s,side),qty in self._futures_fill_wait.items():
+            if s==symbol:
+                issues.append(f"{side.upper()} fill is waiting for TSE position confirmation at {qty:+d}")
+
+        managed=self.store.managed()
+        active_ids={o.id for o in self.orders if o.symbol==symbol}
+        for oid in self._recent_ack:
+            if managed.get(oid,(None,None))[0]==symbol and oid not in active_ids:
+                issues.append(f"accepted order {oid} has not appeared in the active TSE order list")
+        for oid in self._cancel_pending:
+            if managed.get(oid,(None,None))[0]==symbol:
+                issues.append(f"cancellation of limit order {oid} is still unconfirmed")
+        for token,action,pending_symbol,_detail in self.store.uncertain():
+            if pending_symbol==symbol:
+                issues.append(f"{action or 'order'} write {token} remains unresolved")
+
+        if isinstance(error,ReconciliationPending) and error.symbol==symbol:
+            issues.append(str(error))
+        elif error is not None:
+            message=str(error)
+            lower=message.lower()
+            if symbol in message and any(word in lower for word in ("reconcil","order","ioc","fill","position")):
+                issues.append(message[:180])
+
+        if not issues:
+            self._txx_reconcile_since=None
+            self._txx_reconcile_alerted=False
+            return
+        now=time.monotonic()
+        if self._txx_reconcile_since is None:
+            self._txx_reconcile_since=now
+        if self._txx_reconcile_alerted or now-self._txx_reconcile_since<30:
+            return
+        summary="; ".join(dict.fromkeys(issues))[:650]
+        self._queue_txx_reconciliation_alert(f"unresolved for 30s: {summary}")
+
     def _selected(self,symbol):
         return symbol in self.instruments or symbol==self.cfg["futures_symbol"] or symbol in self.cfg.get("bond_symbols",[])
 
@@ -1953,10 +2038,13 @@ class Engine:
                 start=time.monotonic()
                 try:
                     if await self.maintenance_gate():
+                        self._refresh_txx_reconciliation_alert()
                         await asyncio.sleep(1)
                         continue
                     await self.cycle()
+                    self._refresh_txx_reconciliation_alert()
                 except ReconciliationPending as e:
+                    self._refresh_txx_reconciliation_alert(e)
                     if self.last_error!=str(e):
                         LOG.info("Awaiting exchange reconciliation: %s",e)
                     self.last_error=str(e)
@@ -1966,6 +2054,7 @@ class Engine:
                     # No new write while an acceptance is unreconciled. This is
                     # normal worker lag until the 30s timeout in _snapshot.
                 except Exception as e:
+                    self._refresh_txx_reconciliation_alert(e)
                     self.failures+=1
                     self.last_error=str(e)
                     self._observed={}

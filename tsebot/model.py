@@ -131,6 +131,11 @@ def target(ins, book, side, existing, collar, bounds=None):
     if side == "buy":
         if bid is None:
             price = floor_tick(ins.ref, tick)
+        elif ins.kind == "futures" and ins.symbol == "TXX.3" and bid < lower:
+            # A broken/remote TXX.3 bid must not leave the bounty BID empty.
+            # Park at the eligible floor, still subject to the strict
+            # non-crossing check in valid() below and the engine's risk guards.
+            price = lower
         else:
             price = floor_tick(bid, tick) + tick
         if ask is not None:

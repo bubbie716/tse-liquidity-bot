@@ -11,6 +11,7 @@ CANCEL=re.compile(r"^(LIVE|PAPER) cancel (\S+) (buy|sell) @ (\S+)$")
 SEED_STATUS=re.compile(r"^(\S+) seed: (.+)$")
 SEED_RESULT=re.compile(r"^(\S+) seed result: ([^,]+), filled (\S+)$")
 UUID=re.compile(r"\b([0-9a-fA-F]{8})-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b")
+OWNER_PING_PREFIX="[OWNER_PING] "
 
 def clean(text):
     return UUID.sub(r"\1…"," ".join(str(text).split()))

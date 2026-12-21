@@ -4,7 +4,7 @@ import logging
 import os
 import discord
 from discord import app_commands
-from .terminal_mirror import normalize_queued_line
+from .terminal_mirror import normalize_queued_line, OWNER_PING_PREFIX
 LOG=logging.getLogger(__name__)
 
 def make_client(engine):
@@ -76,7 +76,12 @@ def make_client(engine):
     register_market("resume","Resume one paused instrument; price guards still apply.",engine.resume_symbol)
 
     async def reconcile_txx3(i:discord.Interaction, position:int, reviewed_order_history:bool):
-        await invoke(i,engine.reconcile_txx3,position,reviewed_order_history)
+        async def reconcile():
+            result=await engine.reconcile_txx3(position,reviewed_order_history)
+            if not str(result).startswith("TXX.3 reconciled at"):
+                engine._queue_txx_reconciliation_alert(str(result))
+            return result
+        await invoke(i,reconcile)
     tree.add_command(app_commands.Command(
         name="reconcile_txx3",
         description="Manually reconcile TXX.3 after review; exit recovery may keep one reducing limit.",
@@ -97,18 +102,27 @@ def make_client(engine):
                 messages=[]
                 ids=[]
                 size=0
+                ping_owner=False
                 for event_id,line in batch:
+                    tagged=line.startswith(OWNER_PING_PREFIX)
+                    if tagged:
+                        line=line.removeprefix(OWNER_PING_PREFIX)
                     line=normalize_queued_line(line)
                     if not line:
                         ids.append(event_id)
                         continue
                     line=line[:1800]
+                    if tagged:
+                        line=f"<@{owner}> {line}"
                     if size+len(line)+1>1900 and messages: break
                     messages.append(line)
                     ids.append(event_id)
                     size+=len(line)+1
+                    ping_owner=ping_owner or tagged
                 if messages:
-                    await channel.send("\n".join(messages),allowed_mentions=discord.AllowedMentions.none())
+                    mentions=(discord.AllowedMentions(everyone=False,users=[discord.Object(id=owner)],roles=False,replied_user=False)
+                              if ping_owner else discord.AllowedMentions.none())
+                    await channel.send("\n".join(messages),allowed_mentions=mentions)
                 engine.store.mark_sent(ids)
     client.flush_logs=flush_logs
 
