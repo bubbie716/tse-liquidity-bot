@@ -8,9 +8,9 @@ A Python 3.11+ bot for the **in-game DemocracyCraft TSE**, using TXX.3 and activ
 - Quote one unit per side. Improve the best external price by one tick when possible without crossing. If the external ask is beyond the eligible band, a safe in-band ask may post at the upper edge, but only when it remains above the best bid. If the external TXX.3 bid is below its eligible band, a safe bid may post at the lower edge when it remains strictly below the best ask; all inventory and risk limits still apply. TXX.3 can recover a stranded anchor from stable fresh reference data when the external spread is both unusably wide and materially inconsistent with the reference; this takes at least 120 seconds and three metadata reads. The optional, bounded TXX.3 lock-shift module can deliberately execute one IOC after a failed credit-recovery test; see TENURE-UPGRADE.md. Preserve a unique best quote; improve a tied quote only when there is a free tick. Actual FIFO priority is determined by TSE.
 - No naked bond sell orders: by default seed one unit from the current ask with a capped IOC limit order and a 60-second cooldown; if no suitable ask exists, buy passively. Offer owned units for sale. Futures can quote both directions by default; cap **full contract notional**, not the 10% initial margin. No intentional borrowing.
 - At most one managed order per side per instrument. Atomic price modification uses `expected_remaining_qty` and a fresh idempotency key, retaining the remaining quantity. Normal passive price controls do not intentionally cross the displayed book or another bot quote. Bond acquisition and enabled lock-shifts are bounded IOC exceptions.
-- Manual `/exit_txx3` switches TXX.3 to persistent exit-only mode: retain one passive reducing limit for tenure, use a collar-bounded marketable IOC only for inventory beyond that one, and never open new TXX.3 exposure. It is opt-in and does not run on deployment. When flat, TXX.3 pauses to prevent re-entry. `/cancel_txx3_exit` disables the mode and pauses TXX.3; `/resume TXX.3` returns it to ordinary guarded quoting.
+- The manual `/exit_txx3` command has been removed. On startup, the bot clears any saved exit-only flag so that mode cannot re-arm and interfere with `/reconcile_txx3`. Normal guarded quoting and passive inventory recovery remain available. `/cancel_txx3_exit` remains as a legacy cleanup command.
 - Prioritize sides by historical 14-calendar-day bounty payout averages, with missing days treated as zero. This is historical, not a forecast. All affordable eligible sides are attempted. The payout history does not necessarily cover every day if the public API's 500-record limit truncates it.
-- The new template targets **0.5 seconds**; existing production config is preserved by deployment. Books are fetched concurrently; order and inventory reconciliation, server latency, writes and backoff may make actual updates slower. Live credited standings refresh independently every 5 seconds by default; historical payouts refresh every 5 minutes.
+- The new template targets **0.5 seconds**; existing production settings are preserved by deployment, with a one-time migration of the TXX.3 position cap to ±20. Later deployments preserve that local config. Books are fetched concurrently; order and inventory reconciliation, server latency, writes and backoff may make actual updates slower. Live credited standings refresh independently every 5 seconds by default; historical payouts refresh every 5 minutes.
 - **Daily maintenance:** cancel managed quotes beginning 12:59 AM Eastern, pause new exchange polling and order submissions from 1:00 to 2:00 AM Eastern, then verify cancellation, balances and positions before restoring the previous running mode. A manual /stop prevents scheduled auto-resume. Startup during maintenance defers authenticated checks until reopening. Uses America/New_York (EST/EDT); the time zone and schedule are configurable. In-flight requests may still time out if maintenance begins during a slow request.
 - The 10,000-dollar bankroll is a hard configured exposure ceiling, with a 2,500-dollar per-instrument default and 100-dollar available-cash reserve. Bounty proceeds are not used to raise the ceiling automatically. Positions and order prices count toward this estimate; mark movements or asynchronous fills can temporarily exceed the cap before the next cycle. Use an otherwise empty dedicated TSE account.
 - References refresh every minute: latest hourly futures candle close, bond last price. A +/-2.5% collar prevents chasing prices excessively far from those references. The bond tick defaults to 0.01 based on displayed book precision; confirm exchange validation before live use. Bond accrued interest is included in cash/exposure estimates.
@@ -79,8 +79,7 @@ Commands:
 | /opportunities | Rank historical side payouts |
 | /config | Read active startup settings; edit config.json then restart |
 | /liquidate | Cancel quotes and work passive inventory-reducing limits; not guaranteed to fill |
-| /exit_txx3 | Keep one reducing TXX.3 limit and use bounded IOC only for excess inventory |
-| /cancel_txx3_exit | Disable exit-only and pause TXX.3; resume it explicitly to quote normally |
+| /cancel_txx3_exit | Clear legacy exit-only mode if present |
 
 ## 4. Authenticate without trading
 
@@ -162,7 +161,7 @@ See [GUARD-UPGRADE.md](GUARD-UPGRADE.md) for the original price protection and b
 
 ## Futures inventory update
 
-See [INVENTORY-UPGRADE.md](INVENTORY-UPGRADE.md) for the default five-contract projected futures position limit, credit diagnostics and reconciliation behavior.
+See [INVENTORY-UPGRADE.md](INVENTORY-UPGRADE.md) for the default twenty-contract projected futures position limit, credit diagnostics and reconciliation behavior.
 
 ## Inventory recovery and missing-credit cross-check
 

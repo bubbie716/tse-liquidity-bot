@@ -57,7 +57,11 @@ class Engine:
         self._futures_reconcile_probe=None
         self._txx_reconcile_since=None
         self._txx_reconcile_alerted=False
-        self._futures_exit_only=bool(self.store.get("futures_exit_only",False))
+        # Disable the legacy manual exit-only mode on restart. It repeatedly
+        # left TXX.3 orders that blocked the owner's reconciliation command.
+        self._futures_exit_only=False
+        if self.store.get("futures_exit_only",False):
+            self.store.set("futures_exit_only",False)
         self._futures_exit_ioc=self.store.get("futures_exit_ioc")
         self._futures_exit_notice=""
         self._metadata_day=None
@@ -552,7 +556,7 @@ class Engine:
         support the same reducing direction and no order/mutation is pending.
         """
         expected=self._futures_expected
-        cap=self.cfg.get("futures_position_limit",5)
+        cap=self.cfg.get("futures_position_limit",20)
         target=self._recovery_target()
         same_reducing_side=(expected is not None and
             ((reported>target and expected>target) or
@@ -588,7 +592,7 @@ class Engine:
 
     def _inventory_capacity(self,ins,side,old=None):
         if ins.kind!="futures": return None
-        cap=self.cfg.get("futures_position_limit",5)
+        cap=self.cfg.get("futures_position_limit",20)
         if ins.symbol not in self.positions:
             return 0
         pos=self.positions[ins.symbol]
@@ -614,7 +618,7 @@ class Engine:
             if self._inventory_notices.get(key)!=reason:
                 self._inventory_notices[key]=reason
                 LOG.info("Inventory guard %s %s: %s (position %+d, limit ±%d)",ins.symbol,side,reason,
-                         self.positions.get(ins.symbol,0),self.cfg.get("futures_position_limit",5))
+                         self.positions.get(ins.symbol,0),self.cfg.get("futures_position_limit",20))
         elif key in self._inventory_notices:
             self._inventory_notices.pop(key,None)
             LOG.info("Inventory guard %s %s: quoting eligible again",ins.symbol,side)
@@ -654,7 +658,7 @@ class Engine:
         return True
 
     def _recovery_target(self):
-        return self.cfg.get("inventory_recovery_target",min(2,self.cfg.get("futures_position_limit",5)-1))
+        return self.cfg.get("inventory_recovery_target",min(2,self.cfg.get("futures_position_limit",20)-1))
 
     def _update_recovery_latch(self,ins):
         if ins.kind!="futures" or ins.symbol!=self.cfg["futures_symbol"]:
@@ -667,7 +671,7 @@ class Engine:
         else:
             p=self.positions[ins.symbol]
             side="sell" if p>0 else "buy" if p<0 else None
-            if abs(p)>=self.cfg.get("futures_position_limit",5):
+            if abs(p)>=self.cfg.get("futures_position_limit",20):
                 new=side
             elif self._recovery_latch==side and abs(p)>self._recovery_target():
                 new=side
@@ -683,7 +687,7 @@ class Engine:
         if (not self.cfg.get("inventory_recovery_enabled",True) or ins.kind!="futures"
                 or ins.symbol!=self.cfg["futures_symbol"] or self.mode!="quoting"):
             return False
-        cap=self.cfg.get("futures_position_limit",5)
+        cap=self.cfg.get("futures_position_limit",20)
         p=self.positions.get(ins.symbol,0)
         return (self._recovery_latch is not None or abs(p)>=cap or
                 (self._futures_expected is not None and abs(self._futures_expected)>=cap))
@@ -697,7 +701,7 @@ class Engine:
         if abs(p)<=self._recovery_target():
             return None
         side="sell" if p>0 else "buy"
-        if self._recovery_latch!=side and abs(p)<self.cfg.get("futures_position_limit",5):
+        if self._recovery_latch!=side and abs(p)<self.cfg.get("futures_position_limit",20):
             return None
         return side
 
@@ -1122,10 +1126,10 @@ class Engine:
         lower,upper=self.guard.bounds(ins)
         if not lower<=price<=upper or price<=ZERO: return False
         next_pos=position+(1 if side=="buy" else -1)
-        cap=min(self.cfg.get("lock_shift_max_position",5),self.cfg.get("futures_position_limit",5))
+        cap=min(self.cfg.get("lock_shift_max_position",5),self.cfg.get("futures_position_limit",20))
         # Leave one slot below the actual inventory cap for passive quoting.
         # Still respect a separately configured, tighter lock-shift cap.
-        headroom=min(cap,self.cfg.get("futures_position_limit",5)-1)
+        headroom=min(cap,self.cfg.get("futures_position_limit",20)-1)
         return abs(next_pos)<=headroom or abs(next_pos)<abs(position)
 
     def _credit_fresh(self,key):
@@ -2093,7 +2097,7 @@ class Engine:
                 f"Error: {self.last_error or 'none'}")
     def _inventory_report(self):
         s=self.cfg["futures_symbol"]
-        limit=self.cfg.get("futures_position_limit",5)
+        limit=self.cfg.get("futures_position_limit",20)
         if s not in self.positions: return f"unknown / ±{limit}"
         p=self.positions[s]
         buys=sum(o.qty for o in self.orders if o.symbol==s and o.side=="buy")
@@ -2126,8 +2130,8 @@ class Engine:
                "**Trading**",
                f"Budget {cash('budget')} · per market {cash('per_symbol_cap')} · reserve {cash('cash_reserve')}",
                f"Quote ×{c['quote_quantity']} · futures shorts {flag('allow_futures_short')}",
-               f"Futures inventory limit: ±{c.get('futures_position_limit',5)} contracts (including same-side working and pending orders)",
-               f"Inventory recovery {flag('inventory_recovery_enabled',True)} · trigger ±{c.get('futures_position_limit',5)} → target ±{self._recovery_target()} · 1 passive contract · {c.get('inventory_recovery_cooldown_seconds',30)}s mutation cooldown",
+               f"Futures inventory limit: ±{c.get('futures_position_limit',20)} contracts (including same-side working and pending orders)",
+               f"Inventory recovery {flag('inventory_recovery_enabled',True)} · trigger ±{c.get('futures_position_limit',20)} → target ±{self._recovery_target()} · 1 passive contract · {c.get('inventory_recovery_cooldown_seconds',30)}s mutation cooldown",
                f"Recovery reference collar: adverse ≤{pct(min(dec(c['price_collar']),dec(c.get('inventory_recovery_adverse_collar','0.025'))))} · favorable ≤{pct(c.get('inventory_recovery_favorable_collar','0.05'))}",
                f"Markets: {c['futures_symbol']}, {', '.join(c['bond_symbols'])} · bond tick {c['bond_tick']}",
                "**Timing**",

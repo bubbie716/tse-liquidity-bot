@@ -41,7 +41,7 @@
   "chase_move_limit": 4,
   "chase_window_seconds": 20,
   "chase_cooldown_seconds": 60,
-  "futures_position_limit": 5,
+  "futures_position_limit": 20,
   "adaptive_price_enabled": true,
   "adaptive_futures_one_sided_enabled": true,
   "adaptive_confirm_seconds": 120,

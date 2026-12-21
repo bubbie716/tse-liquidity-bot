@@ -4,7 +4,7 @@ Simulation-only TSE bot update.
 
 ## Futures recovery with hysteresis
 
-The default hard position cap remains ±5 contracts. At a synchronized confirmed position of either +5 or -5 (or beyond), the bot now latches recovery in the reducing direction and continues until +2 or -2, respectively. The latch persists in SQLite across restarts and pauses; it is not released at +4 or -4. It clears on a confirmed position at/below the inner target (including manual position changes). Normal market-making price protections then apply. Existing recovery path: one passive GTC contract, directional reference band, 30-second mutation cooldown, fresh synchronized position, cancellation verification, no new lock shift during recovery. No forced market liquidation.
+The default hard position cap is now ±20 contracts. At a synchronized confirmed position of either +20 or -20 (or beyond), the bot latches recovery in the reducing direction and continues until +2 or -2, respectively. The latch persists in SQLite across restarts and pauses; it is not released at +19 or -19. It clears on a confirmed position at/below the inner target (including manual position changes). Normal market-making price protections then apply. Existing recovery path: one passive GTC contract, directional reference band, 30-second mutation cooldown, fresh synchronized position, cancellation verification, no new lock shift during recovery. No forced market liquidation.
 
 ## Three-unit bond target
 

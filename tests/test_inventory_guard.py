@@ -229,7 +229,7 @@ class OtherTests(unittest.TestCase):
         self.assertIn(bond,m.observations)
 
     def test_default_cap(self):
-        self.assertEqual(load_config(Path("config.json"))["futures_position_limit"],5)
+        self.assertEqual(load_config(Path("config.json"))["futures_position_limit"],20)
     def test_inventory_log_format(self):
         message="Inventory guard TXX.3 buy: net position / outstanding order cap (position +5, limit ±5)"
         record=logging.LogRecord("tsebot.engine",logging.INFO,"",0,message,(),None)

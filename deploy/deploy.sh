@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Deploy tested code from a private GitHub repo via the TRIGKEY's same-account runner.
-# Never modify .env, config.json, data/, or the installed systemd unit.
+# Preserve .env, data/ and the installed systemd unit. A one-time TXX.3
+# position-cap migration updates only futures_position_limit in config.json.
 set -Eeuo pipefail
 umask 077
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 app="${TSE_DEPLOY_DIR:-$HOME/tse-liquidity-bot}"
 state="$HOME/.local/state/tse-bot-deploy"
+limit_migration_marker="$state/futures-position-limit-20.done"
 service=tse-liquidity.service
 revision="${GITHUB_SHA:-local}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
@@ -28,7 +30,7 @@ flock -n 9 || { echo "Another deployment is running."; exit 1; }
 echo "Preparing revision $revision without interrupting the running bot."
 stage="$(mktemp -d "$state/stage.XXXXXX")"
 backup="$(mktemp -d "$state/backup.XXXXXX")"
-# Only source/config-free files are staged. Never copy secrets back to the Actions workspace.
+# Only source and tests are staged. Never copy local config, data or secrets to Actions.
 cp -a "$repo/tsebot" "$repo/tests" "$repo/requirements.txt" "$stage/"
 old_python="$app/.venv/bin/python"
 candidate_python="$old_python"
@@ -68,8 +70,10 @@ if systemctl --user is-active --quiet "$service"; then was_active=1; fi
 cp -a "$app/tsebot" "$backup/"
 [[ ! -d "$app/tests" ]] || cp -a "$app/tests" "$backup/"
 cp -a "$app/requirements.txt" "$backup/"
+cp -a "$app/config.json" "$backup/config.json"
 swapped_env=0
 changed=0
+config_migration_applied=0
 
 verify() {
   (cd "$app" && PYTHONPATH="$app" "$app/.venv/bin/python" "$repo/deploy/verify_idle.py" "$app")
@@ -83,6 +87,10 @@ rollback() {
     cp -a "$backup/tsebot" "$app/"
     [[ ! -d "$backup/tests" ]] || cp -a "$backup/tests" "$app/"
     cp -a "$backup/requirements.txt" "$app/"
+    cp -a "$backup/config.json" "$app/config.json"
+  fi
+  if [[ "$config_migration_applied" == 1 ]]; then
+    rm -f "$limit_migration_marker"
   fi
   if [[ "$swapped_env" == 1 ]]; then
     rm -f "$app/.venv"
@@ -115,6 +123,36 @@ on_failure() {
 trap on_failure ERR INT TERM
 
 changed=1
+if [[ ! -f "$limit_migration_marker" ]]; then
+  python3 - "$app/config.json" <<'PY'
+import json
+import os
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+path = Path(sys.argv[1])
+mode = stat.S_IMODE(path.stat().st_mode)
+config = json.loads(path.read_text(encoding="utf-8"))
+previous = config.get("futures_position_limit")
+config["futures_position_limit"] = 20
+fd, temporary = tempfile.mkstemp(prefix=".config.json.", dir=path.parent)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as output:
+        json.dump(config, output, indent=2)
+        output.write("\n")
+        output.flush()
+        os.fsync(output.fileno())
+    os.chmod(temporary, mode)
+    os.replace(temporary, path)
+finally:
+    if os.path.exists(temporary):
+        os.unlink(temporary)
+print(f"Migrated futures_position_limit: {previous} -> 20")
+PY
+  config_migration_applied=1
+fi
 rm -rf "$app/tsebot" "$app/tests"
 mv "$stage/tsebot" "$stage/tests" "$app/"
 cp "$stage/requirements.txt" "$app/requirements.txt"
@@ -136,6 +174,9 @@ if [[ "$was_active" == 1 ]]; then
   echo "New process is active with stable PID $pid."
 else
   echo "Service was previously stopped; deployed without enabling trading."
+fi
+if [[ "$config_migration_applied" == 1 ]]; then
+  printf '%s\n' "20" > "$limit_migration_marker"
 fi
 trap - ERR INT TERM
 printf '%s\n' "$revision" > "$state/deployed-revision"

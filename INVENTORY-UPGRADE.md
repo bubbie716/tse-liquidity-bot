@@ -1,18 +1,18 @@
 # Futures inventory protection
 
 This release is for the DemocracyCraft liquidity-bounty bot. TXX.3 now defaults
-to a maximum projected absolute net position of five contracts
-(`futures_position_limit: 5`). Existing production config is preserved; the
-new setting receives this default automatically even when absent from the
-server's config.json. No config edit is needed for the default.
+to a maximum projected absolute net position of twenty contracts
+(`futures_position_limit: 20`). The first deployment migrates only this setting
+in the installed config; later deployments preserve the server's local config.
+New installs receive this default automatically.
 
 - Inside the limit, quote both sides when the other guards permit.
-- At/above +5, cancel and stop new bids; passive asks may reduce inventory.
-- At/below -5, cancel and stop new asks; passive bids may reduce inventory.
+- At/above +20, cancel and stop new bids; passive asks may reduce inventory.
+- At/below -20, cancel and stop new asks; passive bids may reduce inventory.
 - Count all same-side working and pending quantities when calculating capacity.
   Clamp large quote quantities to available capacity. Check again before every
-  submission, including lock-shift IOC orders; the tighter of the two position
-  limits applies to lock shifts.
+  submission, including lock-shift IOC orders; lock shifts also keep their
+  separate, tighter configured position limit (5 by default).
 - If a futures order disappears or is partially filled, compare terminal
   status/remaining quantity and the observed net fills to the reported account
   position. Unknown terminal orders inhibit new orders on that side; if

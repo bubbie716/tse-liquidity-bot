@@ -56,11 +56,12 @@ def load_config(path):
         raise ValueError("auto_seed_bonds must be boolean")
     if not isinstance(cfg["bond_seed_cooldown_seconds"],(int,float)) or cfg["bond_seed_cooldown_seconds"]<10:
         raise ValueError("bond_seed_cooldown_seconds must be >=10")
-    # Existing deployment config is intentionally preserved by GitHub Actions.
+    # Existing deployment config is preserved except for the one-time TXX.3
+    # position-cap migration performed by deploy.sh.
     defaults={"tenure_poll_seconds":3,"tenure_stall_seconds":12,"tenure_max_age_seconds":15,
               "tenure_repost_enabled":True,"repost_cooldown_seconds":30,"repost_daily_limit":240,
               "lock_shift_enabled":False,"lock_shift_daily_limit":21,"lock_shift_cooldown_seconds":60,
-              "lock_shift_max_position":5,"futures_position_limit":5,
+              "lock_shift_max_position":5,"futures_position_limit":20,
               "daily_price_collar":cfg["price_collar"],"daily_price_collars":{},
               "bond_seed_collars":{},"daily_reference_overrides":{},
               "chase_move_limit":4,"chase_window_seconds":20,"chase_cooldown_seconds":60}
