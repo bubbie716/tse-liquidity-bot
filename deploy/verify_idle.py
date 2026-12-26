@@ -60,7 +60,7 @@ async def verify_idle(api, db, managed_symbols=None, all_bonds=False):
             relevant=_active_managed_orders(raw,normalized_symbols,managed_ids,all_bonds)
         if relevant:
             names=sorted({str(order.get("symbol") or "unknown") for order in relevant})
-            raise RuntimeError(f"{message} Managed instrument order(s) still active: {', '.join(names)}.")
+            raise RuntimeError(f"{message} active orders on managed instruments: {', '.join(names)}.")
 
     check_active(await api.orders_raw(),"TSE")
     for (oid,) in unseen:
