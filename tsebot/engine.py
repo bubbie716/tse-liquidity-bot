@@ -347,13 +347,20 @@ class Engine:
                         raise ReconciliationPending(f"Awaiting order reconciliation: {oid}",managed.get(oid,(None,None))[0])
             for r in raw:
                 oid=str(r["order_id"])
-                if oid not in managed:
-                    ident=r.get("futures_id") or r.get("bond_id")
-                    unmanaged_ins=by_id.get(str(ident))
-                    if unmanaged_ins and unmanaged_ins.symbol==self.cfg["futures_symbol"]:
-                        raise RuntimeError(f"Unmanaged active TXX.3 order {oid}; manual order reconciliation required")
-                    raise RuntimeError(f"Unmanaged active order {oid}; use a dedicated account or manually clear it")
                 ident=r.get("futures_id") or r.get("bond_id")
+                raw_symbol=r.get("symbol")
+                if oid not in managed:
+                    unmanaged_ins=by_id.get(str(ident)) if ident is not None else None
+                    if unmanaged_ins is None and raw_symbol is not None:
+                        unmanaged_ins=self.instruments.get(str(raw_symbol))
+                    if raw_symbol==self.cfg["futures_symbol"] or (unmanaged_ins and unmanaged_ins.symbol==self.cfg["futures_symbol"]):
+                        raise RuntimeError(f"Unmanaged active TXX.3 order {oid}; manual order reconciliation required")
+                    if unmanaged_ins:
+                        raise RuntimeError(f"Unmanaged active order {oid} on managed instrument {unmanaged_ins.symbol}; manual order reconciliation required")
+                    if ident is None and not raw_symbol:
+                        raise RuntimeError(f"Unmanaged active order {oid} has no identifiable instrument")
+                    LOG.debug("Ignoring active external order %s on unmanaged instrument %s",oid,raw_symbol or ident)
+                    continue
                 ins=by_id.get(str(ident))
                 if not ins:
                     if time.monotonic()-self._cancel_pending.get(oid,-1e9)>5:
