@@ -59,6 +59,8 @@ Paper mode starts automatically by default, reads real public books and adds **s
 
 If a TXX.3 order, IOC, or position remains unreconciled for 30 seconds, the private report channel sends one alert and pings the configured Discord owner. It rearms after the issue clears.
 
+After the configured consecutive-cycle failure limit (3 by default), an automatic pause schedules a restart attempt after 60 seconds. Failed attempts retry after another minute. Manual `/stop` and `/emergency` clear the retry; unresolved write outcomes remain paused for manual reconciliation.
+
 Commands:
 
 | Command | Action |
