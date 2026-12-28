@@ -2279,38 +2279,65 @@ class Engine:
                 lines.append(f"{label}: {issue}")
         return "\n".join(lines)
 
-    def payout_report(self):
-        if self.payout_rows is None: return "No authenticated payout data yet."
-        try: payouts=rows(self.payout_rows,"payouts","items")
-        except ValueError: return "Exchange payout response unavailable."
+    def payout_report_pages(self, days_per_page=3):
+        if self.payout_rows is None:
+            return ["No authenticated payout data yet."]
+        try:
+            payouts=rows(self.payout_rows,"payouts","items")
+        except ValueError:
+            return ["Exchange payout response unavailable."]
         selected={self.cfg["futures_symbol"],*self.cfg.get("bond_symbols",[])}
-        if not self.cfg.get("bond_symbols"): selected.update(self.instruments)
+        if not self.cfg.get("bond_symbols"):
+            selected.update(self.instruments)
         grouped=defaultdict(list)
         seen=set()
         invalid=0
         for r in payouts:
             try:
-                if r["symbol"] not in selected or r["side"] not in ("bid","ask"): continue
+                if r["symbol"] not in selected or r["side"] not in ("bid","ask"):
+                    continue
                 pid=r.get("payout_id")
-                if pid and pid in seen: continue
-                if pid: seen.add(pid)
+                if pid and pid in seen:
+                    continue
+                if pid:
+                    seen.add(pid)
                 amount=dec(r["payout_amount"])
                 seconds=int(dec(r["tenure_seconds"]))
-                if seconds<0 or amount<0: raise ValueError("invalid payout")
+                if seconds<0 or amount<0:
+                    raise ValueError("invalid payout")
                 grouped[r["et_date"]].append((r["symbol"],r["side"],amount,seconds))
             except (KeyError,TypeError,ValueError,ArithmeticError):
                 invalid+=1
-        if not grouped: return "No payouts for selected instruments in the latest exchange records."
+        if not grouped:
+            return ["No payouts for selected instruments in the latest exchange records."]
+        if days_per_page<1:
+            raise ValueError("days_per_page must be positive")
+
+        dates=sorted(grouped,reverse=True)
         total=sum((r[2] for records in grouped.values() for r in records),ZERO)
-        lines=[f"**Official payouts · R${total:,.2f}** (latest {sum(map(len,grouped.values()))} selected records)"]
-        for d,records in sorted(grouped.items(),reverse=True):
-            subtotal=sum((r[2] for r in records),ZERO)
-            lines.append(f"**{d} ET · R${subtotal:,.2f}**")
-            for sym,side,amount,seconds in records:
-                h,m=divmod(seconds//60,60)
-                lines.append(f"🏆 {sym} {side} · R${amount:,.2f} · {h}h {m:02d}m")
-        if invalid: lines.append(f"⚠️ Skipped {invalid} invalid records.")
-        return "\n".join(lines)
+        record_count=sum(map(len,grouped.values()))
+        page_count=(len(dates)+days_per_page-1)//days_per_page
+        pages=[]
+        for page_index,start in enumerate(range(0,len(dates),days_per_page)):
+            page_dates=dates[start:start+days_per_page]
+            lines=[
+                f"**Official payouts · R${total:,.2f}** (latest {record_count} selected records)",
+                f"**Page {page_index+1}/{page_count} · {page_dates[0]} to {page_dates[-1]} ET**",
+            ]
+            for d in page_dates:
+                records=grouped[d]
+                subtotal=sum((r[2] for r in records),ZERO)
+                lines.append(f"**{d} ET · R${subtotal:,.2f}**")
+                for sym,side,amount,seconds in records:
+                    h,m=divmod(seconds//60,60)
+                    lines.append(f"🏆 {sym} {side} · R${amount:,.2f} · {h}h {m:02d}m")
+            if invalid and page_index==0:
+                lines.append(f"⚠️ Skipped {invalid} invalid records.")
+            pages.append("\n".join(lines))
+        return pages
+
+    def payout_report(self):
+        return self.payout_report_pages()[0]
 
     def order_report(self):
         return "\n".join(f"{o.symbol} {o.side.upper()} {o.qty} @ {o.price} ({o.status})" for o in self.orders) or "No orders."
