@@ -2123,7 +2123,7 @@ class Engine:
                             if restart_mode:
                                 self._auto_restart_mode=restart_mode
                                 self._auto_restart_at=time.monotonic()+AUTO_RESTART_DELAY_SECONDS
-                                self._event(f"🔁 API recovery retry scheduled in {AUTO_RESTART_DELAY_SECONDS}s.")
+                                self._event(f"🔁 Automatic restart scheduled in {AUTO_RESTART_DELAY_SECONDS}s after repeated cycle failures.")
                             else:
                                 self._auto_restart_mode=None
                                 self._auto_restart_at=None
