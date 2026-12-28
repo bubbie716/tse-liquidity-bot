@@ -18,6 +18,7 @@ from .tenure import TenureMonitor, top_depth, credits
 from .guards import PriceGuard
 
 LOG = logging.getLogger(__name__)
+AUTO_RESTART_DELAY_SECONDS=60
 
 class ReconciliationPending(RuntimeError):
     def __init__(self,message,symbol=None):
@@ -57,6 +58,8 @@ class Engine:
         self._futures_reconcile_probe=None
         self._txx_reconcile_since=None
         self._txx_reconcile_alerted=False
+        self._auto_restart_at=None
+        self._auto_restart_mode=None
         # Disable the legacy manual exit-only mode on restart. It repeatedly
         # left TXX.3 orders that blocked the owner's reconciliation command.
         self._futures_exit_only=False
@@ -1989,7 +1992,10 @@ class Engine:
             LOG.info("Market resumed %s",s)
             return f"▶️ **{s} resumed** · {'quoting permitted' if self.mode=='quoting' else 'global mode: '+self.mode}. Price guards remain active."
 
-    async def stop(self):
+    async def stop(self, *, automatic=False):
+        if not automatic:
+            self._auto_restart_at=None
+            self._auto_restart_mode=None
         was_active=self.mode!="paused" or self.resume_mode!="paused"
         self.mode="paused" # immediately inhibit further submissions inside any running cycle
         self.guard.reset_adaptation()
@@ -2008,6 +2014,8 @@ class Engine:
             return result
 
     async def start(self, liquidate=False):
+        self._auto_restart_at=None
+        self._auto_restart_mode=None
         async with self.lock:
             if self.live and self.store.uncertain():
                 return "Blocked: unresolved write journal. Inspect TSE and run reconcile."
@@ -2028,6 +2036,42 @@ class Engine:
                 self._event("▶️ Liquidation started." if liquidate else "▶️ Trading started.")
             self.failures=0
             return f"{'LIVE' if self.live else 'PAPER'} {self.mode} enabled."
+
+    def _schedule_auto_restart(self,mode,reason):
+        self._auto_restart_mode=mode
+        self._auto_restart_at=time.monotonic()+AUTO_RESTART_DELAY_SECONDS
+        self._event(f"🔁 Auto-retry scheduled in {AUTO_RESTART_DELAY_SECONDS}s · {clean(reason)[:140]}")
+
+    async def _attempt_auto_restart(self):
+        mode=self._auto_restart_mode
+        self._auto_restart_at=None
+        self._auto_restart_mode=None
+        if not mode:
+            return
+        if self.live and self.store.uncertain():
+            self._event("⚠️ Auto-restart held · unresolved write needs manual reconciliation.")
+            LOG.warning("Automatic restart held by unresolved write journal")
+            return
+        try:
+            result=await self.start(liquidate=(mode=="liquidating"))
+        except Exception as e:
+            self.last_error=str(e)
+            if self.live and self.store.uncertain():
+                self._event("⚠️ Auto-restart held · unresolved write needs manual reconciliation.")
+                LOG.warning("Automatic restart held by unresolved write journal: %s",e)
+            else:
+                self._schedule_auto_restart(mode,str(e))
+            return
+        if self.mode==mode:
+            self._event(f"🔄 **Trading auto-restarted** · {mode} after API recovery.")
+            LOG.info("Automatic restart enabled %s after API failure cooldown",mode)
+        elif result.startswith("Maintenance pause"):
+            LOG.info("Automatic restart armed for market reopening")
+        elif self.live and self.store.uncertain():
+            self._event("⚠️ Auto-restart held · unresolved write needs manual reconciliation.")
+            LOG.warning("Automatic restart held by unresolved write journal")
+        else:
+            self._schedule_auto_restart(mode,result)
 
     async def run(self):
         # Bounty fetch independent of the fast loop.
@@ -2075,8 +2119,19 @@ class Engine:
                     LOG.warning("Cycle failed (%d): %s",self.failures,e)
                     if self.failures>=self.cfg["max_failures"] or (self.live and self.store.uncertain()):
                         if self.mode!="paused":
+                            restart_mode=self.mode if not (self.live and self.store.uncertain()) else None
+                            if restart_mode:
+                                self._auto_restart_mode=restart_mode
+                                self._auto_restart_at=time.monotonic()+AUTO_RESTART_DELAY_SECONDS
+                                self._event(f"🔁 API recovery retry scheduled in {AUTO_RESTART_DELAY_SECONDS}s.")
+                            else:
+                                self._auto_restart_mode=None
+                                self._auto_restart_at=None
+                                self._event("⚠️ Auto-restart held · unresolved write needs manual reconciliation.")
                             self._event(f"⚠️ **Trading paused** · {clean(self.last_error)[:220]}")
-                            LOG.error("Paused: %s",await self.stop())
+                            LOG.error("Paused: %s",await self.stop(automatic=True))
+                if self._auto_restart_at is not None and time.monotonic()>=self._auto_restart_at:
+                    await self._attempt_auto_restart()
                 delay=max(0.1,self.cfg["poll_seconds"]-(time.monotonic()-start))
                 if self.failures: delay=max(delay,min(30,2**min(self.failures,5)))
                 await asyncio.sleep(delay)
@@ -2086,6 +2141,7 @@ class Engine:
             await asyncio.gather(*tasks,return_exceptions=True)
 
     def status(self):
+        retry=("inactive" if self._auto_restart_at is None else f"in {max(0,int(self._auto_restart_at-time.monotonic()+0.999))}s")
         return (f"{'LIVE' if self.live else 'PAPER'} | {self.mode}\n"
                 f"Cash available (estimated): ${self.cash:,.2f}\n"
                 f"Instrument count: {len(self.instruments)} | working orders: {len(self.orders)}\n"
@@ -2101,7 +2157,8 @@ class Engine:
                 f"Chase cooldowns: {self._cooldown_report()}\n"
                 f"Maintenance: {('paused; resume '+self.resume_mode+'; '+self.maintenance_notice) if self.maintenance_active else 'inactive'}\n"
                 f"Last successful cycle: {datetime.fromtimestamp(self.last_cycle,ZoneInfo('America/New_York')).strftime('%H:%M:%S ET') if self.last_cycle else 'none'}\n"
-                f"Error: {self.last_error or 'none'}")
+                f"Error: {self.last_error or 'none'}\n"
+                f"Auto-restart: {retry}")
     def _inventory_report(self):
         s=self.cfg["futures_symbol"]
         limit=self.cfg.get("futures_position_limit",20)
