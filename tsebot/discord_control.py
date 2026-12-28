@@ -53,6 +53,53 @@ def make_client(engine):
             await invoke(i,fn,instrument)
         tree.add_command(app_commands.Command(name=name,description=description,callback=callback),guild=guild)
 
+    class PayoutPagesView(discord.ui.View):
+        def __init__(self,pages,owner_id):
+            super().__init__(timeout=300)
+            self.pages=pages
+            self.index=0
+            self.owner_id=owner_id
+            self._sync_buttons()
+
+        def _sync_buttons(self):
+            self.newer.disabled=self.index<=0
+            self.older.disabled=self.index>=len(self.pages)-1
+
+        async def interaction_check(self,i:discord.Interaction):
+            if i.user.id!=self.owner_id or i.guild_id!=guild_id:
+                await i.response.send_message("Not authorized.",ephemeral=True)
+                return False
+            return True
+
+        @discord.ui.button(label="Newer",style=discord.ButtonStyle.secondary)
+        async def newer(self,i:discord.Interaction,button:discord.ui.Button):
+            self.index=max(0,self.index-1)
+            self._sync_buttons()
+            await i.response.edit_message(content=self.pages[self.index],view=self)
+
+        @discord.ui.button(label="Older",style=discord.ButtonStyle.secondary)
+        async def older(self,i:discord.Interaction,button:discord.ui.Button):
+            self.index=min(len(self.pages)-1,self.index+1)
+            self._sync_buttons()
+            await i.response.edit_message(content=self.pages[self.index],view=self)
+
+    async def payouts(i:discord.Interaction):
+        if not await authorized(i):
+            return
+        try:
+            pages=engine.payout_report_pages(days_per_page=3)
+            view=PayoutPagesView(pages,owner) if len(pages)>1 else None
+            await i.response.send_message(
+                pages[0],view=view,ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none())
+        except Exception as e:
+            await i.response.send_message(f"Failed: {str(e)[:1500]}",ephemeral=True)
+
+    tree.add_command(app_commands.Command(
+        name="payouts",
+        description="Browse official personal payouts, three days per page.",
+        callback=payouts),guild=guild)
+
     register("start","Enable liquidity quoting in the configured mode.",engine.start)
     register("stop","Pause and cancel only bot-managed orders.",engine.stop)
     register("emergency","Pause immediately and verify managed order cancellations.",engine.stop)
@@ -67,7 +114,7 @@ def make_client(engine):
     register("profit","Show NAV change since the first bot snapshot.",engine.profit_report)
     register("bounties","Show observed best-price time (not credited FIFO tenure).",engine.bounty_report)
     register("standings","Show credited bounty standings for the selected markets only.", engine.standings_report)
-    register("payouts","Show latest official personal payouts in live mode.",engine.payout_report)
+
     register("opportunities","Rank sides by historical daily bounty payout.",engine.opportunity_report)
     register("config","Show startup configuration; edit config.json and restart to change.",
              engine.config_report)

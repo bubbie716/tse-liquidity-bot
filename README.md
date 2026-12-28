@@ -75,7 +75,7 @@ Commands:
 | /profit | NAV change since first snapshot (includes transfers, not isolated realized P&L) |
 | /bounties | Local observed best-price minutes, not official FIFO tenure |
 | /standings | Selected-market credited tenure and estimated bounty standings |
-| /payouts | Recent official personal payouts, grouped by ET date and totaled (live only) |
+| /payouts | Recent official personal payouts, three ET days per page (live only) |
 | /opportunities | Rank historical side payouts |
 | /config | Read active startup settings; edit config.json then restart |
 | /liquidate | Cancel quotes and work passive inventory-reducing limits; not guaranteed to fill |
