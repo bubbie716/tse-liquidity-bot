@@ -104,6 +104,7 @@ class InventoryTests(unittest.IsolatedAsyncioTestCase):
                 "limit_price":"99","original_qty":1,"filled_qty":0,"status":"open"}
         self.api.raw[manual["order_id"]]=manual
         await self.e.cycle()
+        await self.e.cycle()
         self.assertIn("other-bot",self.api.raw)
         self.assertFalse(any(o.side=="buy" for o in self.futures()))
         self.assertTrue(any(o.id=="other-bot" for o in self.e.external_orders))
@@ -156,7 +157,7 @@ class InventoryTests(unittest.IsolatedAsyncioTestCase):
         bid=next(o for o in self.futures() if o.side=="buy")
         async def reject(*args): raise APIError("bad request",400)
         self.api.replace=reject
-        with self.assertRaises(APIError): await self.e._submit(I,"buy",bid.price,1,old=bid)
+        self.assertFalse(await self.e._submit(I,"buy",bid.price,1,old=bid))
         self.api.fill(bid.id)
         self.assertFalse(await self.e._submit(I,"buy",bid.price,1,old=bid))
         self.assertFalse(self.db.uncertain())

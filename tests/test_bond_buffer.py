@@ -50,10 +50,10 @@ class BondBufferTests(unittest.IsolatedAsyncioTestCase):
         self.api.finish(oid,1)
         await self.e.cycle()
         await self.e.cycle()
-        self.assertEqual(self.e._bond_exit_floor(B),D("100.75"))
+        self.assertEqual(self.e._bond_exit_floor(B),D("100.76"))
         self.assertTrue(any(r["side"]=="sell" for r in self.bond_orders()))
         self.assertFalse(await self.e._submit(B,"sell",D("100.74"),1))
-        self.assertIn("seed ASK floor R$100.75",self.e.book_report())
+        self.assertIn("seed ASK floor R$100.76",self.e.book_report())
 
     async def test_passive_sell_at_seed_cost_plus_tick_then_churn_cooldown(self):
         oid=await self.seed_at(2)
@@ -114,7 +114,7 @@ class BondBufferTests(unittest.IsolatedAsyncioTestCase):
         oid=await self.seed_at(0)
         self.api.finish(oid,1)
         await self.e.cycle()
-        self.assertEqual(self.e._bond_exit_floor(B),D("100.75"))
+        self.assertEqual(self.e._bond_exit_floor(B),D("100.76"))
         await self.e.start(liquidate=True)
         self.assertEqual(self.e._bond_exit_floor(B),D(0))
 

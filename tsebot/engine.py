@@ -1058,7 +1058,12 @@ class Engine:
             if s in blocked or s in self.paused_symbols or s in self._lock_intent or self.store.lock_ioc(s): continue
             ins=self.instruments[s]
             if any(o.symbol==s and o.side==side for o in self.external_orders):
-                continue # another process owns this side; TSE's order stays untouched
+                # Another process owns this side; leave its order untouched and
+                # clear any duplicate managed quote through a normal TSE cancel.
+                for own in [o for o in self.orders if o.symbol==s and o.side==side]:
+                    if own.status in ("open","partial"):
+                        await self._cancel(own)
+                continue
             existing=[o for o in self.orders if o.symbol==s and o.side==side]
             if len(existing)>1:
                 for o in existing: await self._cancel(o)
