@@ -1,4 +1,4 @@
-"""Bond buffer, acquisition floor, seed fill reconciliation and rapid turnover."""
+"""Bond buffer, acquisition floor, TSE snapshot seed resolution and rapid turnover."""
 import time
 import unittest
 from dataclasses import replace
@@ -74,17 +74,22 @@ class BondBufferTests(unittest.IsolatedAsyncioTestCase):
         restarted=Engine(self.api,self.db,{**CFG,"auto_seed_bonds":True},live=True)
         self.assertGreater(restarted._bond_seed_cooldown(B.symbol),0)
 
-    async def test_confirm_position_before_releasing_seed(self):
+    async def test_absent_seed_ioc_follows_tse_position_snapshot(self):
         oid=await self.seed_at(1)
         self.api.finish(oid,1)
-        self.api.pos[B.symbol]=1 # lagged holdings
-        await self.e.cycle()
-        self.assertEqual(self.db.seed_state(B.symbol)[1],oid)
-        self.assertEqual(self.bond_orders(),[])
-        self.api.pos[B.symbol]=2
+        self.api.pos[B.symbol]=1 # position endpoint still reports the prior quantity
         await self.e.cycle()
         self.assertIsNone(self.db.seed_state(B.symbol)[1])
-        self.assertEqual(self.e._bond_exit_floor(B),D("100.75"))
+        self.assertEqual(self._active_seed_orders(),[])
+        self.assertEqual(self.e._bond_exit_floor(B),D(0))
+        self.assertTrue(any(r["side"]=="buy" for r in self.bond_orders()))
+        self.api.pos[B.symbol]=2
+        await self.e.cycle()
+        self.assertEqual(self.e.positions[B.symbol],2)
+        self.assertIsNone(self.db.seed_state(B.symbol)[1])
+
+    def _active_seed_orders(self):
+        return [o for o in self.api.raw.values() if o.get("time_in_force")=="IOC"]
 
     async def test_confirmed_sell_detector_even_if_net_inventory_unchanged(self):
         oid=await self.seed_at(2)

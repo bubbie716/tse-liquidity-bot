@@ -13,22 +13,20 @@ New installs receive this default automatically.
   Clamp large quote quantities to available capacity. Check again before every
   submission, including lock-shift IOC orders; lock shifts also keep their
   separate, tighter configured position limit (5 by default).
-- If a futures order disappears or is partially filled, compare terminal
-  status/remaining quantity and the observed net fills to the reported account
-  position. Unknown terminal orders inhibit new orders on that side; if
-  confirmed fills are ahead of the position feed, reserve the more conservative
-  bound until the net position reconciles. Opposing confirmed fills may net out.
-  Cancellation and position reads are asynchronous; the guard cannot guarantee
-  an exact hard exchange-side limit if data is delayed or someone trades
-  manually. Existing excess inventory is not force-liquidated. More conservative
-  capacity can remain reserved if the exchange position is inconsistent.
-- Known order-race HTTP 400 responses for PATCH/DELETE are handled as benign
-  only when authenticated order detail independently confirms terminal status.
-  Other errors are still handled by the existing failure protections.
+- TSE's latest active-order snapshot and position response drive inventory
+  capacity. Orders absent from the active list are not locally projected as fills.
+  Snapshots and order writes are not atomic, so the actual account can briefly
+  move before the next snapshot; the limit is enforced from the freshest data
+  available.
+- Active orders owned by another process on a selected instrument are reserved
+  in capacity and risk calculations, left untouched, and block quoting on that
+  side. Orders on other instruments are outside this bot's trading scope.
+- API errors continue through the configured cycle-failure pause and 60-second
+  retry policy; pending local journal records do not block trading or require a
+  manual reconciliation command. Existing excess inventory is not force-liquidated.
 - Competing-depth lock-shift logs are deduplicated by reason and side for 60
   seconds. Bonds no longer log the intentional futures-only exclusion.
-- Reconciliation delays for one instrument do not discard other instruments'
-  official tenure observations. Existing recovery timing is unchanged (3s
+- Official tenure observations are independent of the quote-order snapshot. Existing recovery timing is unchanged (3s
   credit polls, 12s stall detection, 30s repost cooldown, 21 lock shifts/day).
 - New `/credit` explains whether a fresh exchange response is missing a
   selected side, has an invalid value, or is stale/disabled. It cannot determine

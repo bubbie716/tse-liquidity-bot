@@ -8,9 +8,6 @@ from contextlib import closing
 from pathlib import Path
 from tsebot.api import TSE
 
-TERMINAL={"filled","cancelled","canceled","rejected","expired"}
-
-
 def _active_managed_orders(raw, managed_symbols, managed_ids, all_bonds):
     """Select active orders that can conflict with this bot's configured markets.
 
@@ -43,15 +40,11 @@ async def verify_idle(api, db, managed_symbols=None, all_bonds=False):
         str(symbol).strip().upper() for symbol in managed_symbols
     }
     managed_ids=set()
-    unseen=[]
     if db.exists():
         with closing(sqlite3.connect(f"file:{db}?mode=ro",uri=True)) as conn:
             tables={r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if "managed" in tables:
                 managed_ids={str(r[0]) for r in conn.execute("SELECT id FROM managed")}
-            if "operations" in tables and conn.execute("SELECT COUNT(*) FROM operations WHERE state='pending'").fetchone()[0]:
-                raise RuntimeError("Unresolved order mutation journal. Reconcile manually.")
-            unseen=list(conn.execute("SELECT id FROM unseen")) if "unseen" in tables else []
 
     def check_active(raw, message):
         if normalized_symbols is None:
@@ -62,10 +55,9 @@ async def verify_idle(api, db, managed_symbols=None, all_bonds=False):
             names=sorted({str(order.get("symbol") or "unknown") for order in relevant})
             raise RuntimeError(f"{message} active orders on managed instruments: {', '.join(names)}.")
 
+    # TSE active orders are authoritative; local write journals and unseen IDs
+    # never hold deployment if the live order snapshot is clear.
     check_active(await api.orders_raw(),"TSE")
-    for (oid,) in unseen:
-        if str((await api.order(oid)).get("status","")).lower() not in TERMINAL:
-            raise RuntimeError("An accepted order has not reached a terminal state.")
     # Repeat to catch asynchronous acceptance between reads.
     check_active(await api.orders_raw(),"TSE")
     return True
@@ -86,7 +78,7 @@ async def main(app):
         await verify_idle(api,app/"data"/"live.sqlite3",managed_symbols,all_bonds=not bool(bond_symbols))
     finally:
         await api.close()
-    print("Exchange verification passed: no active orders on managed instruments or pending mutation journal.")
+    print("Exchange verification passed: no active orders on managed instruments.")
 
 
 if __name__=="__main__":

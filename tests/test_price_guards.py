@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tsebot.api import APIError
-from tsebot.engine import Engine, ReconciliationPending
+from tsebot.engine import Engine
 from tsebot.guards import PriceGuard
 from tsebot.model import D
 from tsebot.store import Store, day
@@ -121,20 +121,20 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(B.symbol,{o.symbol for o in self.e.orders})
         self.assertIn("**Price protection**",self.e.config_report())
 
-    async def test_known_order_404_grace_then_fails_closed(self):
+    async def test_active_order_snapshot_replaces_absent_acknowledged_order(self):
         await self.e.start()
         await self.e.cycle()
         oid=next(iter(self.e._recent_ack))
+        symbol,side=self.db.managed()[oid]
         self.api.raw.pop(oid)
-        async def missing(_): raise APIError("not yet visible",404)
-        self.api.order=missing
-        n=len(self.api.calls)
-        with self.assertRaises(ReconciliationPending): await self.e.cycle()
-        self.assertEqual(len(self.api.calls),n)
-        self.assertIn(oid,self.e._recent_ack)
-        self.e._recent_ack[oid]=time.time()-31
-        with self.assertRaises(APIError): await self.e.cycle()
-        self.assertEqual(len(self.api.calls),n)
+        await self.e.cycle()
+        self.assertNotIn(oid,self.e._recent_ack)
+        self.assertFalse(self.db.uncertain())
+        # The missing order is handled from the current active-order snapshot;
+        # normal quoting may submit a replacement without a detail-endpoint gate.
+        replacement=[o for o in self.e.orders if o.symbol==symbol and o.side==side]
+        self.assertEqual(len(replacement),1)
+        self.assertNotEqual(replacement[0].id,oid)
 
     async def test_inflated_seed_blocked_even_with_rolling_reference(self):
         self.cfg["auto_seed_bonds"]=True

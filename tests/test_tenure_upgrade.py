@@ -119,37 +119,30 @@ class LockTests(unittest.IsolatedAsyncioTestCase):
             sample=time.monotonic(),value=D("100"),status="stalled")
         self.e.tenure.failed[KEY]=self.old.id
     async def asyncTearDown(self): self.db.db.close()
-    async def test_lock_cancel_confirm_one_ioc_and_resume(self):
+    async def test_lock_ioc_is_cleared_when_absent_from_tse_snapshot(self):
         self.assertTrue(await self.e._prepare_lock(I,self.old))
         self.assertEqual(len(self.api.raw),0)
         await self.e._snapshot()
         self.assertTrue(await self.e._advance_lock(I))
         self.assertEqual(self.db.action_count("lock_shift",I.symbol,"both")[0],1)
         self.assertEqual(self.api.pos[I.symbol],-1)
-        pending=self.db.lock_ioc(I.symbol)
-        self.assertIsNotNone(pending)
+        self.assertIsNotNone(self.db.lock_ioc(I.symbol))
         await self.e._snapshot()
-        self.assertTrue(await self.e._advance_lock(I))
+        self.assertFalse(await self.e._advance_lock(I))
         self.assertIsNone(self.db.lock_ioc(I.symbol))
-    async def test_lock_fill_position_visible_before_order_terminal(self):
-        # The IOC has filled, but the active-order feed still lists its
-        # pre-fill state. The next snapshot must not count the fill twice.
+    async def test_active_lock_ioc_is_cancelled_and_absence_clears_tracking(self):
         self.assertTrue(await self.e._prepare_lock(I,self.old))
         await self.e._snapshot()
         self.assertTrue(await self.e._advance_lock(I))
-        oid,baseline,_=self.db.lock_ioc(I.symbol)
+        oid,_,_=self.db.lock_ioc(I.symbol)
         terminal=self.api.closed[oid]
         self.api.raw[oid]={**terminal,"status":"open","filled_qty":0}
         await self.e._snapshot()
-        self.assertEqual(self.e.positions[I.symbol],baseline-1)
         self.assertTrue(await self.e._advance_lock(I))
-        self.api.raw.pop(oid)
+        self.api.raw.pop(oid,None)
         await self.e._snapshot()
-        self.assertTrue(await self.e._advance_lock(I))
+        self.assertFalse(await self.e._advance_lock(I))
         self.assertIsNone(self.db.lock_ioc(I.symbol))
-        self.assertIsNone(self.e._futures_expected)
-        self.assertFalse(self.e._futures_fill_wait)
-        self.assertFalse(self.e._futures_unconfirmed)
 
     async def test_lock_shift_preserves_one_contract_of_headroom(self):
         self.assertFalse(self.e._lock_params_ok(I,"buy",D("100"),4))
@@ -158,11 +151,11 @@ class LockTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.e._lock_params_ok(I,"sell",D("100"),4))
         self.assertTrue(self.e._lock_params_ok(I,"buy",D("100"),-4))
 
-    async def test_lock_shift_blocked_when_previous_fill_unreconciled(self):
-        self.e._futures_expected=1
-        self.e._futures_fill_wait[KEY]=1
-        self.assertFalse(await self.e._prepare_lock(I,self.old))
-        self.assertEqual(len(self.api.raw),2)
+    async def test_local_pending_journal_does_not_block_lock_shift(self):
+        self.db.begin("create",I.symbol,{"side":"buy"})
+        self.assertTrue(await self.e._prepare_lock(I,self.old))
+        self.assertEqual(len(self.api.raw),0)
+        self.assertTrue(self.db.uncertain())
 
     async def test_repost_cancel_and_create_new_at_same_price(self):
         self.e.cfg["lock_shift_enabled"]=False
@@ -196,14 +189,14 @@ class LockTests(unittest.IsolatedAsyncioTestCase):
     async def test_daily_cap_persists(self):
         for i in range(21): self.assertTrue(self.db.claim_action("lock_shift",I.symbol,"both",21,0))
         self.assertFalse(await self.e._prepare_lock(I,self.old))
-    async def test_uncertain_position_blocks_new_quotes(self):
+    async def test_absent_lock_ioc_uses_tse_snapshot_even_if_position_lags(self):
         await self.e._prepare_lock(I,self.old)
         await self.e._snapshot()
         await self.e._advance_lock(I)
         self.api.pos[I.symbol]=0
         await self.e._snapshot()
-        self.assertTrue(await self.e._advance_lock(I))
-        self.assertIsNotNone(self.db.lock_ioc(I.symbol))
+        self.assertFalse(await self.e._advance_lock(I))
+        self.assertIsNone(self.db.lock_ioc(I.symbol))
 
 class Reports(unittest.TestCase):
     def test_book_and_payout(self):

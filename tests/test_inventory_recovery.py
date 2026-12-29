@@ -84,14 +84,16 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.e._recovery_required(self.e.instruments[I.symbol]))
         self.assertEqual([t for s,t in self.api.tifs if s==I.symbol],["GTC"]*5)
 
-    async def test_confirm_lagged_fill_before_next_order(self):
+    async def test_missing_recovery_order_is_replaced_from_tse_active_snapshot(self):
         await self.start()
         await self.e._snapshot()
-        self.api.fill(self.futures()[0].id,reflect=False)
+        old=self.futures()[0]
+        self.api.fill(old.id,reflect=False)
         self.release_cooldown()
         await self.e.cycle()
-        self.assertEqual(self.futures(),[])
-        self.assertTrue(self.e._futures_fill_wait)
+        self.assertEqual(len(self.futures()),1)
+        self.assertNotEqual(self.futures()[0].id,old.id)
+        self.assertEqual(self.e.positions[I.symbol],18)
         self.api.pos[I.symbol]=17
         await self.e.cycle()
         self.assertEqual(len(self.futures()),1)

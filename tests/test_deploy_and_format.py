@@ -17,7 +17,7 @@ class FakeReadOnlyExchange:
     async def order(self,oid): return self.status[oid]
 
 class VerifyTests(unittest.IsolatedAsyncioTestCase):
-    async def test_idle_verification_and_pending_journal(self):
+    async def test_idle_verification_uses_tse_active_orders_only(self):
         with tempfile.TemporaryDirectory() as temp:
             p=Path(temp)/"live.sqlite3"; db=Store(p); api=FakeReadOnlyExchange()
             try:
@@ -27,13 +27,13 @@ class VerifyTests(unittest.IsolatedAsyncioTestCase):
                     await verify_idle(api,p)
                 api.active=[]
                 token=db.begin("create","TXX.3",{})
-                with self.assertRaisesRegex(RuntimeError,"Unresolved"):
-                    await verify_idle(api,p)
+                self.assertTrue(await verify_idle(api,p))
                 db.accepted(token,"oid","TXX.3","buy")
-                api.status["oid"]={"status":"pending"}
-                with self.assertRaisesRegex(RuntimeError,"terminal"):
+                self.assertTrue(await verify_idle(api,p))
+                api.active=[{"order_id":"oid","symbol":"TXX.3"}]
+                with self.assertRaisesRegex(RuntimeError,"active orders"):
                     await verify_idle(api,p)
-                api.status["oid"]={"status":"filled"}
+                api.active=[]
                 self.assertTrue(await verify_idle(api,p))
             finally: db.db.close()
 

@@ -43,7 +43,7 @@ class Store:
         with self.db:
             self.db.execute("INSERT INTO operations VALUES(?,?,?,?,?,?)",(token,action,symbol,json.dumps(detail),"pending",time.time()))
         return token
-    def accepted(self, token, oid=None, symbol=None, side=None, seed=False, lock_baseline=None, seed_intent=None, exit_ioc=None):
+    def accepted(self, token, oid=None, symbol=None, side=None, seed=False, lock_baseline=None, seed_intent=None):
         with self.db:
             if oid:
                 self.db.execute("INSERT OR REPLACE INTO managed VALUES(?,?,?)",(oid,symbol,side))
@@ -55,9 +55,6 @@ class Store:
                     self.db.execute("INSERT OR REPLACE INTO kv VALUES (?,?)",(f"bond_seed_intent:{symbol}",json.dumps({**seed_intent,"oid":oid})))
             if lock_baseline is not None and oid:
                 self.db.execute("INSERT OR REPLACE INTO lock_ioc VALUES(?,?,?,?)",(symbol,oid,lock_baseline,time.time()))
-            if exit_ioc is not None and oid:
-                self.db.execute("INSERT OR REPLACE INTO kv VALUES (?,?)",
-                                ("futures_exit_ioc",json.dumps({**exit_ioc,"oid":oid})))
             self.db.execute("UPDATE operations SET state='accepted' WHERE token=?",(token,))
     def rejected(self, token):
         with self.db:
@@ -68,13 +65,12 @@ class Store:
         with self.db:
             self.db.execute("DELETE FROM unseen WHERE id=?",(oid,))
     def uncertain(self):
+        # Diagnostic only. Trading never gates on this local journal; a
+        # successful TSE snapshot resolves pending writes automatically.
         return list(self.db.execute("SELECT token,action,symbol,detail FROM operations WHERE state='pending'"))
-    def acknowledge(self, symbol=None):
+    def resolve_pending(self):
         with self.db:
-            if symbol is None:
-                self.db.execute("UPDATE operations SET state='manually_reviewed' WHERE state='pending'")
-            else:
-                self.db.execute("UPDATE operations SET state='manually_reviewed' WHERE state='pending' AND symbol=?",(symbol,))
+            self.db.execute("UPDATE operations SET state='exchange_snapshot' WHERE state='pending'")
     def add_tenure(self, date, symbol, side, seconds):
         with self.db:
             self.db.execute("INSERT INTO tenure VALUES (?,?,?,?) ON CONFLICT(day,symbol,side) DO UPDATE SET seconds=seconds+excluded.seconds",
@@ -99,7 +95,7 @@ class Store:
         return list(self.db.execute("SELECT id,symbol,side,filled,total FROM log_watches WHERE done=0 ORDER BY created"))
 
     def sync_log_positions(self, positions):
-        # When no unreconciled bot order exists for a symbol, exchange inventory is a safe baseline.
+        # Use exchange inventory as a baseline when no tracked fill watch is active.
         with self.db:
             for symbol,qty in positions.items():
                 if not self.db.execute("SELECT 1 FROM log_watches WHERE symbol=? AND done=0 LIMIT 1",(symbol,)).fetchone():

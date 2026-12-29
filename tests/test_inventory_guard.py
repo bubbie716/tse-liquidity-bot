@@ -87,92 +87,50 @@ class InventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(next(o for o in self.futures() if o.side=="buy").qty,1)
         self.assertEqual(next(o for o in self.futures() if o.side=="sell").qty,3)
 
-    async def test_lagged_buy_fill_reserves_last_slot(self):
+    async def test_missing_active_order_is_replaced_from_tse_snapshot(self):
         await self.start(4)
-        await self.e._snapshot()
         bid=next(o for o in self.futures() if o.side=="buy")
-        self.api.fill(bid.id,reflect=False)
+        self.api.fill(bid.id,reflect=False)  # TSE no longer reports it as active.
         await self.e.cycle()
-        self.assertEqual(self.e._futures_fill_wait[(I.symbol,"buy")],5)
+        bids=[o for o in self.futures() if o.side=="buy"]
+        self.assertEqual(len(bids),1)
+        self.assertNotEqual(bids[0].id,bid.id)
+        self.assertEqual(self.e.positions[I.symbol],4)
+        self.assertFalse(self.db.uncertain())
+
+    async def test_external_active_order_is_reserved_and_left_untouched(self):
+        await self.start(4)
+        manual={"order_id":"other-bot","futures_id":I.ident,"side":"buy",
+                "limit_price":"99","original_qty":1,"filled_qty":0,"status":"open"}
+        self.api.raw[manual["order_id"]]=manual
+        await self.e.cycle()
+        self.assertIn("other-bot",self.api.raw)
         self.assertFalse(any(o.side=="buy" for o in self.futures()))
+        self.assertTrue(any(o.id=="other-bot" for o in self.e.external_orders))
+
+    async def test_position_snapshot_at_cap_stops_risk_increasing_side(self):
+        await self.start(4)
         self.api.pos[I.symbol]=5
         await self.e.cycle()
-        self.assertFalse(self.e._futures_fill_wait)
-        self.assertFalse(any(o.side=="buy" for o in self.futures()))
-
-    async def test_unconfirmed_disappearance_blocks_replacement_until_terminal(self):
-        await self.start(4)
-        await self.e._snapshot()
-        bid=next(o for o in self.futures() if o.side=="buy")
-        self.api.fill(bid.id,reflect=False)
-        self.api.hide.add(bid.id)
         await self.e.cycle()
-        self.assertIn(bid.id,self.e._futures_unconfirmed)
-        self.assertEqual(self.e._inventory_capacity(I,"buy"),0)
-        self.api.hide.clear()
-        self.api.pos[I.symbol]=5
-        await self.e.cycle()
-        self.assertFalse(self.e._futures_unconfirmed)
-        self.assertFalse(self.e._futures_fill_wait)
+        self.assertEqual({o.side for o in self.futures()},{"sell"})
+        self.assertIn("blocked BID",self.e.status())
 
-    async def test_offsetting_fills_do_not_deadlock(self):
+    async def test_offsetting_disappearances_follow_current_position_snapshot(self):
         await self.start(0)
         await self.e._snapshot()
         for o in self.futures(): self.api.fill(o.id,reflect=True)
         await self.e.cycle()
         self.assertEqual(self.api.pos[I.symbol],0)
-        self.assertFalse(self.e._futures_fill_wait)
         self.assertEqual({o.side for o in self.futures()},{"buy","sell"})
 
-    async def test_watchdog_recovers_stale_arithmetic_at_inventory_cap(self):
-        await self.start(4)
-        await self.e._snapshot()
-        bid=next(o for o in self.futures() if o.side=="buy")
-        ask=next(o for o in self.futures() if o.side=="sell")
-        # Position updated while the order stream still showed the bid.
-        self.api.pos[I.symbol]=5
-        await self.e._snapshot()
-        self.api.fill(bid.id,reflect=False)
-        await self.api.cancel(ask.id)
-        await self.e.cycle()
-        self.assertEqual(self.e._futures_expected,6)
-        self.assertFalse(self.futures())
-        clock=time.monotonic()
-        with patch("tsebot.engine.time.monotonic") as now:
-            for seconds in range(0,32,2):
-                now.return_value=clock+seconds
-                await self.e._reconcile_futures_fills([],self.api.pos)
-                if seconds<30:
-                    self.assertEqual(self.e._futures_expected,6)
-            self.assertIsNone(self.e._futures_expected)
-        await self.e.cycle()
-        self.assertEqual([o.side for o in self.futures()],["sell"])
-
-    async def test_watchdog_never_releases_unknown_orders(self):
-        await self.start(4)
-        await self.e._snapshot()
-        bid=next(o for o in self.futures() if o.side=="buy")
-        self.api.fill(bid.id,reflect=True)
-        self.api.hide.add(bid.id)
-        await self.e.cycle()
-        await self.e.cycle()
-        clock=time.monotonic()
-        with patch("tsebot.engine.time.monotonic") as now:
-            for seconds in range(0,62,2):
-                now.return_value=clock+seconds
-                await self.e._reconcile_futures_fills([],self.api.pos)
-        self.assertIn(bid.id,self.e._futures_unconfirmed)
-        self.assertIsNone(self.e._futures_reconcile_probe)
-        self.assertIsNone(self.e._recovery_side(I))
-
-    async def test_negative_pending_fill_reserves_short_slot(self):
+    async def test_negative_position_uses_snapshot_to_size_asks(self):
         await self.start(-4)
-        await self.e._snapshot()
-        ask=next(o for o in self.futures() if o.side=="sell")
-        self.api.fill(ask.id,reflect=False)
+        self.api.pos[I.symbol]=-5
         await self.e.cycle()
-        self.assertEqual(self.e._futures_fill_wait[(I.symbol,"sell")],-5)
+        await self.e.cycle()
         self.assertFalse(any(o.side=="sell" for o in self.futures()))
+        self.assertTrue(any(o.side=="buy" for o in self.futures()))
 
     async def test_lock_shift_cannot_increase_excess_inventory(self):
         self.e.cfg["lock_shift_max_position"]=20
@@ -180,16 +138,17 @@ class InventoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.e._lock_params_ok(I,"buy",D("100"),5))
         self.assertTrue(self.e._lock_params_ok(I,"sell",D("100"),5))
 
-    async def test_cancel_400_only_verified_terminal_is_benign(self):
+    async def test_cancel_400_waits_for_next_tse_active_snapshot(self):
         await self.start(2)
         await self.e._snapshot()
         bid=next(o for o in self.futures() if o.side=="buy")
         async def reject(_): raise APIError("bad request",400)
         self.api.cancel=reject
-        with self.assertRaises(APIError): await self.e._cancel(bid)
-        self.api.fill(bid.id)
         await self.e._cancel(bid)
         self.assertIn(bid.id,self.e._cancel_pending)
+        self.api.fill(bid.id)
+        await self.e._snapshot()
+        self.assertNotIn(bid.id,self.e._cancel_pending)
 
     async def test_replace_400_terminal_race(self):
         await self.start(2)

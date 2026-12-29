@@ -151,23 +151,9 @@ async def main(args, cfg, db):
                     print("Raw futures position response (private):",json.dumps(raw_positions,default=str,indent=2))
                 print("Normalized selected positions:",await api.positions(engine.instruments))
                 print("Exchange trading permissions:",await api.req("GET","account/permissions",auth=True))
-                print("Unresolved journal entries:",len(store.uncertain()))
+                print("Pending local write records (diagnostic only):",len(store.uncertain()))
             print("Read-only check complete. No orders sent.")
             return
-        if args.command=="reconcile":
-            if not args.live or not args.confirm:
-                raise ValueError("Use reconcile --live --confirm only after manually reviewing TSE")
-            raw=await api.orders_raw()
-            if raw: raise ValueError("Account has active orders; manually cancel/review first")
-            for oid in store.unseen():
-                detail=await api.order(oid)
-                if detail.get("status") not in ("filled","cancelled","rejected"):
-                    raise ValueError(f"Known accepted order {oid} is not terminal")
-                store.seen(oid)
-            store.acknowledge()
-            print("Unresolved writes marked manually reviewed. Check inventory again before starting.")
-            return
-
         if args.command=="once":
             await engine.cycle() # paused, no order mutations
             print(engine.status())
@@ -232,10 +218,9 @@ async def main(args, cfg, db):
 
 def cli():
     parser=argparse.ArgumentParser(description="DemocracyCraft TSE liquidity-bounty bot")
-    parser.add_argument("command",choices=["check","once","run","reconcile"])
+    parser.add_argument("command",choices=["check","once","run"])
     parser.add_argument("--live",action="store_true",help="Enable authenticated live mode (default is paper)")
     parser.add_argument("--autostart",action="store_true",help="Arm quoting immediately on run")
-    parser.add_argument("--confirm",action="store_true",help="Confirm manual review for reconcile")
     parser.add_argument("--show-positions-schema",action="store_true",help="Show raw local futures position response during check")
     parser.add_argument("--config",default="config.json")
     parser.add_argument("--data-dir",default="data")

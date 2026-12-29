@@ -104,7 +104,6 @@ def make_client(engine):
     register("stop","Pause and cancel only bot-managed orders.",engine.stop)
     register("emergency","Pause immediately and verify managed order cancellations.",engine.stop)
     register("liquidate","Pause quoting and place passive inventory-reducing limits.",lambda:engine.start(liquidate=True))
-    register("cancel_txx3_exit","Disable TXX.3 exit-only and pause that market.",engine.cancel_futures_exit)
     register("status","Show current mode and latest data health.",engine.status)
     register("risk","Show worst-side unleveraged notional exposure.",engine.risk_report)
     register("positions","Show current selected-instrument positions.",engine.position_report)
@@ -120,18 +119,6 @@ def make_client(engine):
              engine.config_report)
     register_market("pause","Pause and cancel managed orders for one instrument.",engine.pause_symbol)
     register_market("resume","Resume one paused instrument; price guards still apply.",engine.resume_symbol)
-
-    async def reconcile_txx3(i:discord.Interaction, position:int, reviewed_order_history:bool):
-        async def reconcile():
-            result=await engine.reconcile_txx3(position,reviewed_order_history)
-            if not str(result).startswith("TXX.3 reconciled at"):
-                engine._queue_txx_reconciliation_alert(str(result))
-            return result
-        await invoke(i,reconcile)
-    tree.add_command(app_commands.Command(
-        name="reconcile_txx3",
-        description="Manually reconcile TXX.3 after review; exit recovery may keep one reducing limit.",
-        callback=reconcile_txx3),guild=guild)
 
     flush_lock=asyncio.Lock()
 

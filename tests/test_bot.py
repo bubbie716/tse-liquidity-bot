@@ -108,13 +108,17 @@ class EngineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.e.mode,"paused")
         self.assertEqual(set(self.api.raw),{"manual"})
         self.assertIn("No active managed",r)
-    async def test_unknown_write_blocks_next_start(self):
+    async def test_unknown_write_does_not_block_next_start(self):
         await self.e.start()
         self.api.fail_create=True
         with self.assertRaises(APIError): await self.e.cycle()
         self.assertTrue(self.db.uncertain())
-        await self.e.stop()
-        self.assertIn("Blocked",await self.e.start())
+        await self.e.stop()  # a successful TSE active-order snapshot resolves the journal
+        self.assertFalse(self.db.uncertain())
+        self.assertIn("LIVE quoting enabled",await self.e.start())
+        self.api.fail_create=False
+        await self.e.cycle()
+        self.assertTrue(self.api.raw)
     async def test_exposure_limit(self):
         self.api.pos[I.symbol]=25
         await self.e.start()

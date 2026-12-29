@@ -8,9 +8,9 @@ A Python 3.11+ bot for the **in-game DemocracyCraft TSE**, using TXX.3 and activ
 - Quote one unit per side. Improve the best external price by one tick when possible without crossing. If the external ask is beyond the eligible band, a safe in-band ask may post at the upper edge, but only when it remains above the best bid. If the external TXX.3 bid is below its eligible band, a safe bid may post at the lower edge when it remains strictly below the best ask; all inventory and risk limits still apply. TXX.3 can recover a stranded anchor from stable fresh reference data when the external spread is both unusably wide and materially inconsistent with the reference; this takes at least 120 seconds and three metadata reads. The optional, bounded TXX.3 lock-shift module can deliberately execute one IOC after a failed credit-recovery test; see TENURE-UPGRADE.md. Preserve a unique best quote; improve a tied quote only when there is a free tick. Actual FIFO priority is determined by TSE.
 - No naked bond sell orders: by default seed one unit from the current ask with a capped IOC limit order and a 60-second cooldown; if no suitable ask exists, buy passively. Offer owned units for sale. Futures can quote both directions by default; cap **full contract notional**, not the 10% initial margin. No intentional borrowing.
 - At most one managed order per side per instrument. Atomic price modification uses `expected_remaining_qty` and a fresh idempotency key, retaining the remaining quantity. Normal passive price controls do not intentionally cross the displayed book or another bot quote. Bond acquisition and enabled lock-shifts are bounded IOC exceptions.
-- The manual `/exit_txx3` command has been removed. On startup, the bot clears any saved exit-only flag so that mode cannot re-arm and interfere with `/reconcile_txx3`. Normal guarded quoting and passive inventory recovery remain available. `/cancel_txx3_exit` remains as a legacy cleanup command.
+- TSE is the source of truth for active orders and positions. Local request-journal records are diagnostic only; a successful TSE snapshot clears pending records and does not pause trading. If an order is absent from TSE's active-order snapshot, the bot treats it as no longer active. The obsolete TXX.3 exit-only and manual reconciliation commands have been removed.
 - Prioritize sides by historical 14-calendar-day bounty payout averages, with missing days treated as zero. This is historical, not a forecast. All affordable eligible sides are attempted. The payout history does not necessarily cover every day if the public API's 500-record limit truncates it.
-- The new template targets **0.5 seconds**; existing production settings are preserved by deployment, with a one-time migration of the TXX.3 position cap to ±20. Later deployments preserve that local config. Books are fetched concurrently; order and inventory reconciliation, server latency, writes and backoff may make actual updates slower. Live credited standings refresh independently every 5 seconds by default; historical payouts refresh every 5 minutes.
+- The new template targets **0.5 seconds**; existing production settings are preserved by deployment, with a one-time migration of the TXX.3 position cap to ±20. Later deployments preserve that local config. Books are fetched concurrently; server latency, writes and backoff may make actual updates slower. Live credited standings refresh independently every 5 seconds by default; historical payouts refresh every 5 minutes.
 - **Daily maintenance:** cancel managed quotes beginning 12:59 AM Eastern, pause new exchange polling and order submissions from 1:00 to 2:00 AM Eastern, then verify cancellation, balances and positions before restoring the previous running mode. A manual /stop prevents scheduled auto-resume. Startup during maintenance defers authenticated checks until reopening. Uses America/New_York (EST/EDT); the time zone and schedule are configurable. In-flight requests may still time out if maintenance begins during a slow request.
 - The 10,000-dollar bankroll is a hard configured exposure ceiling, with a 2,500-dollar per-instrument default and 100-dollar available-cash reserve. Bounty proceeds are not used to raise the ceiling automatically. Positions and order prices count toward this estimate; mark movements or asynchronous fills can temporarily exceed the cap before the next cycle. Use an otherwise empty dedicated TSE account.
 - References refresh every minute: latest hourly futures candle close, bond last price. A +/-2.5% collar prevents chasing prices excessively far from those references. The bond tick defaults to 0.01 based on displayed book precision; confirm exchange validation before live use. Bond accrued interest is included in cash/exposure estimates.
@@ -57,9 +57,7 @@ Paper mode starts automatically by default, reads real public books and adds **s
 5. Install the bot in your server with bot and applications.commands scopes. It needs only View Channel and Send Messages in the optional report channel; it does not need administrator access.
 6. Start the process. Commands are guild-scoped and check the exact configured owner and server IDs; command replies are ephemeral. The private channel receives concise event-driven logs; no periodic dashboards or raw Discord diagnostics. Full terminal logs remain in journalctl.
 
-If a TXX.3 order, IOC, or position remains unreconciled for 30 seconds, the private report channel sends one alert and pings the configured Discord owner. It rearms after the issue clears.
-
-After the configured consecutive-cycle failure limit (3 by default), an automatic pause schedules a restart attempt after 60 seconds. Failed attempts retry after another minute. Manual `/stop` and `/emergency` clear the retry; unresolved write outcomes remain paused for manual reconciliation.
+After the configured consecutive-cycle failure limit (3 by default), an automatic pause schedules a restart attempt after 60 seconds. Failed attempts retry after another minute. Manual `/stop` and `/emergency` clear the retry. Pending local write-journal entries do not pause orders or require a manual reconciliation command; repeated API snapshot failures still count toward the normal retry policy.
 
 Commands:
 
@@ -68,7 +66,6 @@ Commands:
 | /start | Start quoting in the process's configured mode |
 | /stop | Pause; cancel bot-managed orders, then check they are gone |
 | /emergency | Same immediate pause/cancel verification as /stop |
-| /reconcile_txx3 | Manually clear TXX.3-only ambiguity after checking TSE order history; enter the exact signed position and confirm review. Requires three stable position reads. During exit-IOC recovery, it can preserve one known one-lot reducing limit; the IOC and all other TXX.3 orders must be gone. Other markets are untouched. |
 | /status | Mode, cash, last update, errors |
 | /orders | Working orders |
 | /book | Cached market/own quotes, aggregate rival depth, official-credit observations |
@@ -81,11 +78,10 @@ Commands:
 | /opportunities | Rank historical side payouts |
 | /config | Read active startup settings; edit config.json then restart |
 | /liquidate | Cancel quotes and work passive inventory-reducing limits; not guaranteed to fill |
-| /cancel_txx3_exit | Clear legacy exit-only mode if present |
 
 ## 4. Authenticate without trading
 
-Use a dedicated TSE account containing no other working orders, and fund it with the agreed 10,000 in-game dollars. In .env, add TSE_API_KEY with read and appropriate trade permissions; explicitly enable futures permissions on TSE if not already enabled.
+Fund the bot's configured strategy allocation with the agreed 10,000 in-game dollars. Other bots can share the account when they use different instruments; on a selected instrument, an unowned active TSE order is left untouched and blocks the bot from quoting that same side. In .env, add TSE_API_KEY with read and appropriate trade permissions; explicitly enable futures permissions on TSE if not already enabled.
 
 ```bash
 python -m tsebot check --live --show-positions-schema
@@ -111,13 +107,7 @@ python -m tsebot run --live --autostart
 
 Watch the first quotes on TSE and verify both prices and quantities, maker status, actual tenure, and the first futures fill's normalized signed position. Before unattended use, test a cancel/replace on each instrument type, confirm the returned new order ID, then stop and confirm that no bot orders remain. The bot never auto-grants permissions.
 
-A separate SQLite journal records bot-owned IDs and every create/replace request before submission, with idempotency keys. The bot stops rather than guessing if a mutating request has an uncertain outcome. It does not cancel pre-existing manual orders. If any unmanaged order is detected, it refuses to quote. Public book/snapshot failures back off and eventually pause quoting.
-
-If a mutation times out or gives an unknown acknowledgment:
-- Stop the bot and verify every open order in the actual TSE account. Cancel or otherwise resolve unknown orders directly on TSE.
-- Check positions and balances for any fill.
-- Run `python -m tsebot reconcile --live --confirm` only after manually confirming no open orders or unknown pending requests remain.
-- Restart and explicitly arm. Reconciliation does not erase position risk or history.
+A separate SQLite journal records bot-owned IDs and create/replace requests with idempotency keys. TSE's active-order and position snapshots are authoritative for the next cycle; the local journal does not veto a start or quote. Orders on unselected instruments are ignored and left untouched. An unowned TSE order on a selected instrument is tracked as external, reserved in risk calculations and never modified by the bot; its side is skipped. Public book/snapshot API errors still count toward the configured consecutive-cycle retry policy.
 
 **Important:** Except during the scheduled offline window, Ctrl+C and /stop attempt to cancel managed orders and verify the result. GTC orders reside on TSE and may survive a power failure, crash, or network outage. If cancellation is reported as incomplete, cancel them manually on the exchange. A network outage cannot be made risk-free by local code.
 
@@ -151,7 +141,7 @@ See [GITHUB-DEPLOY.md](GITHUB-DEPLOY.md) for the private-repository workflow, TR
 
 - tsebot/model.py — strict normalization, Decimal quote calculation and notional risk.
 - tsebot/api.py — public/auth HTTP client, TSE endpoint adapters.
-- tsebot/engine.py — quote loop, paper simulation, risk, order reconciliation and payouts.
+- tsebot/engine.py — quote loop, paper simulation, risk, TSE snapshot handling and payouts.
 - tsebot/store.py — persistent SQLite state and mutation journal.
 - tsebot/discord_control.py — owner-only slash commands and formatted live notifications.
 - tsebot/__main__.py — CLI, configuration, process locking, shutdown.
@@ -163,7 +153,7 @@ See [GUARD-UPGRADE.md](GUARD-UPGRADE.md) for the original price protection and b
 
 ## Futures inventory update
 
-See [INVENTORY-UPGRADE.md](INVENTORY-UPGRADE.md) for the default twenty-contract projected futures position limit, credit diagnostics and reconciliation behavior.
+See [INVENTORY-UPGRADE.md](INVENTORY-UPGRADE.md) for the default twenty-contract futures position limit, credit diagnostics and TSE snapshot behavior.
 
 ## Inventory recovery and missing-credit cross-check
 
